@@ -49,6 +49,7 @@ from proctoring_engine.fusion.aggregator import FlagDecision
 from proctoring_engine.models import (
     ExamSession,
     Flag,
+    SessionStatus,
     TelemetryEvent,
     TelemetryModality,
     TerminationRecord,
@@ -59,6 +60,10 @@ from proctoring_engine.orchestration._flag_persistence import (
 )
 from proctoring_engine.orchestration._frame_dispatcher import (
     PersistedFlag,
+)
+from proctoring_engine.orchestration._state_machine import (
+    InvalidSessionTransition,
+    apply_transition,
 )
 from proctoring_engine.websocket.client import (
     ClientMessage,
@@ -312,22 +317,23 @@ class FlagPersistenceWorker:
             for event in events:
                 self._insert_telemetry_event(db, exam_session.id, event)
 
-            # Persist the Flag itself.  This will also create the
-            # FlagTelemetryEvent links using the IDs the dispatcher
-            # placed in contributing_event_ids.
-            flag = persist_flag_decision(
-                db, decision, exam_session=exam_session
-            )
-            db.commit()
-            db.refresh(flag)
-
-            # If this flag triggers termination, build the
-            # TerminationRecord and fire the kill-switch callback.
-            # The callback is the WS-layer handler that delivers the
-            # message to the client; we don't await here because
-            # we're in a sync DB worker thread.
+            # If this flag triggers termination, stage the flag without
+            # committing so the Flag, TelemetryEvent rows,
+            # TerminationRecord, and ExamSession.status -> TERMINATED
+            # transition all commit together in a single transaction.
             if decision.triggered_termination:
-                self._handle_kill_switch(db, flag, decision)
+                flag = persist_flag_decision(
+                    db, decision, exam_session=exam_session, commit=False
+                )
+                self._handle_kill_switch(
+                    db, flag, decision, exam_session=exam_session
+                )
+            else:
+                flag = persist_flag_decision(
+                    db, decision, exam_session=exam_session
+                )
+                db.commit()
+                db.refresh(flag)
         except FlagPersistenceError as exc:
             db.rollback()
             logger.error("Flag persistence raised FlagPersistenceError: %s", exc)
@@ -352,43 +358,76 @@ class FlagPersistenceWorker:
         db: Session,
         flag: Flag,
         decision: FlagDecision,
+        *,
+        exam_session: ExamSession,
     ) -> None:
-        """Build a TerminationRecord and fire the kill-switch callback.
+        """Insert a TerminationRecord, transition status, and fire kill-switch.
 
-        The TerminationRecord is a 1:1 row keyed by ``exam_session_id``;
-        if one already exists (e.g. the dispatcher fires two
-        triggered_termination flags back-to-back), we update the
-        ``triggering_flag_id`` to point at the latest one rather than
-        failing the duplicate insert.
+        The caller leaves the ``Flag`` and ``TelemetryEvent`` inserts
+        uncommitted so that this method commits the flag, the
+        ``TerminationRecord``, and the ``ExamSession.status -> TERMINATED``
+        transition together in a single transaction.
 
-        The kill-switch callback is invoked last, after the
-        TerminationRecord is committed.  If the callback raises, we
-        log and continue — the record is the durable evidence;
-        callback failure is not a persistence failure.
+        ``TerminationRecord`` rows are immutable at both layers: the
+        SQLAlchemy ``before_update`` listener
+        (``reject_termination_record_update`` in ``models.py``) and the
+        PostgreSQL ``termination_record_immutable`` trigger both reject
+        ``UPDATE`` and ``DELETE``.  While ``exam_session_id`` remains
+        unique (until Part B-3 drops the constraint and enables
+        append-only re-termination), an existing row must never be
+        updated.  If a record already exists or ``apply_transition``
+        rejects the move (e.g. session already ``TERMINATED`` or
+        ``UNDER_REVIEW``), we log a warning and commit only the flag
+        without raising, bumping ``error_count``, or firing the
+        kill-switch callback.
+
+        The kill-switch callback is invoked last, after the transaction
+        commits.  If the callback raises, we log and continue — the
+        record is the durable evidence; callback failure is not a
+        persistence failure.
         """
-        # Build the TerminationRecord row.
-        termination = (
+        existing = (
             db.query(TerminationRecord)
-            .filter(
-                TerminationRecord.exam_session_id
-                == self._dispatcher._config.context.exam_session_id
-            )
+            .filter(TerminationRecord.exam_session_id == exam_session.id)
             .one_or_none()
         )
-        if termination is None:
-            termination = TerminationRecord(
-                exam_session_id=self._dispatcher._config.context.exam_session_id,
-                triggering_flag_id=flag.id,
-                reason=decision.rule_code,
+        if existing is not None:
+            logger.warning(
+                "FlagPersistenceWorker: termination record %s already exists "
+                "for session %s (status=%s) on flag %s; keeping flag only.",
+                existing.id,
+                exam_session.id,
+                exam_session.status.value,
+                flag.id,
             )
-            db.add(termination)
-        else:
-            # Update the existing record (append-only flag_id means we
-            # don't replace — but the TerminationRecord has no
-            # immutability trigger, so updating the trigger is allowed).
-            termination.triggering_flag_id = flag.id
-            termination.reason = decision.rule_code
-        db.commit()
+            db.commit()
+            db.refresh(flag)
+            return
+
+        termination = TerminationRecord(
+            exam_session_id=exam_session.id,
+            triggering_flag_id=flag.id,
+            reason=decision.rule_code,
+        )
+        db.add(termination)
+        try:
+            apply_transition(exam_session, SessionStatus.TERMINATED, db=db)
+        except InvalidSessionTransition as exc:
+            # Transition rejected (e.g. already TERMINATED or UNDER_REVIEW):
+            # discard the staged TerminationRecord and keep only the flag.
+            db.expunge(termination)
+            logger.warning(
+                "FlagPersistenceWorker: cannot transition session %s to "
+                "terminated on flag %s (%s); keeping flag only.",
+                exam_session.id,
+                flag.id,
+                exc,
+            )
+            db.commit()
+            db.refresh(flag)
+            return
+
+        db.refresh(flag)
         db.refresh(termination)
 
         # Fire the kill-switch callback (which sends the WS message).

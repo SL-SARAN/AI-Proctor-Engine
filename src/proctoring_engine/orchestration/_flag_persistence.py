@@ -116,6 +116,7 @@ def persist_flag_decision(
     *,
     exam_session: ExamSession,
     rule_code: str | None = None,
+    commit: bool = True,
 ) -> Flag:
     """Insert a :class:`Flag` row from a :class:`FlagDecision`.
 
@@ -203,8 +204,9 @@ def persist_flag_decision(
             + float(decision.score_delta)
         )
 
-    db.commit()
-    db.refresh(flag)
+    if commit:
+        db.commit()
+        db.refresh(flag)
     return flag
 
 
