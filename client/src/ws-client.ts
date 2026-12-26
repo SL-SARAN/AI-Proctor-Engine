@@ -16,6 +16,10 @@ export interface WsClientOptions {
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
   pingIntervalMs?: number;
+  // Timeout from WebSocket open until server sends 'session_ready'.
+  // Default (15s) is flagged for calibration against real-world network
+  // latency and cold Durable Object startup times.
+  sessionReadyTimeoutMs?: number;
 }
 
 /**
@@ -31,6 +35,7 @@ export class WsClient {
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private sessionReadyTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Track if we purposefully disconnected or if it's considered terminal
   private isTerminal = false;
@@ -43,6 +48,9 @@ export class WsClient {
       reconnectBaseMs: 1000,
       reconnectMaxMs: 30000,
       pingIntervalMs: 15000,
+      // Flagged for calibration: generous enough for a slow network plus
+      // cold Durable Object start + origin handshake DB/identity checks.
+      sessionReadyTimeoutMs: 15000,
       ...options,
     };
   }
@@ -73,6 +81,7 @@ export class WsClient {
 
   public disconnect() {
     this.isTerminal = true;
+    this.clearSessionReadyTimer();
     this.stopHeartbeat();
     this.clearReconnect();
     if (this.ws) {
@@ -99,6 +108,20 @@ export class WsClient {
     // before checking auth, consent, and session status so that rejections
     // can travel as 4xxx RFC 6455 close frames. We wait for 'session_ready'
     // before transitioning to 'connected' and triggering camera capture.
+    // Guard against a hung server that accepts 101 and never sends either
+    // session_ready or a close frame.
+    this.clearSessionReadyTimer();
+    this.sessionReadyTimer = setTimeout(() => {
+      this.sessionReadyTimer = null;
+      const ws = this.ws;
+      this.ws = null;
+      this.handleTerminalDisconnect(
+        `Session unavailable: timed out waiting for session_ready after ${this.options.sessionReadyTimeoutMs}ms`,
+      );
+      if (ws) {
+        ws.close(4000, 'Timed out waiting for session_ready');
+      }
+    }, this.options.sessionReadyTimeoutMs);
   }
 
   private handleMessage(event: MessageEvent) {
@@ -116,6 +139,7 @@ export class WsClient {
     if (!msg) return; // Ignore unknown or malformed messages
 
     if (msg.type === 'session_ready') {
+      this.clearSessionReadyTimer();
       this.reconnectAttempt = 0;
       this.setStatus('connected');
       this.startHeartbeat();
@@ -130,6 +154,7 @@ export class WsClient {
   }
 
   private handleClose(event: CloseEvent) {
+    this.clearSessionReadyTimer();
     this.stopHeartbeat();
     this.ws = null;
 
@@ -177,6 +202,13 @@ export class WsClient {
     this.reconnectTimer = setTimeout(() => {
       this.connect();
     }, finalDelay);
+  }
+
+  private clearSessionReadyTimer() {
+    if (this.sessionReadyTimer !== null) {
+      clearTimeout(this.sessionReadyTimer);
+      this.sessionReadyTimer = null;
+    }
   }
 
   private clearReconnect() {

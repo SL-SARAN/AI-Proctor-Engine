@@ -142,4 +142,30 @@ describe('main.ts boot consent & readiness gate', () => {
     // CaptureLoop.start() synchronously advances to initMediaCapture -> getUserMedia
     expect(getUserMediaSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('never starts CaptureLoop or getUserMedia and shows error when session_ready times out', async () => {
+    vi.useFakeTimers();
+    try {
+      const startSpy = vi.spyOn(CaptureLoop.prototype, 'start');
+
+      boot();
+      expect(lastWs).not.toBeNull();
+
+      lastWs!.simulateOpen();
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(getUserMediaSpy).not.toHaveBeenCalled();
+
+      // Advance past default sessionReadyTimeoutMs (15000ms)
+      vi.advanceTimersByTime(15000);
+      await Promise.resolve();
+
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(getUserMediaSpy).not.toHaveBeenCalled();
+      expect(lastWs!.readyState).toBe(MockWebSocket.CLOSED);
+      expect(document.getElementById('status-text')?.textContent).toBe('Disconnected');
+      expect(document.getElementById('error-display')?.textContent).toContain('Session unavailable');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
