@@ -708,7 +708,7 @@ class ExamSession(Base):
     flags: Mapped[list["Flag"]] = relationship(
         back_populates="exam_session", cascade="all, delete-orphan"
     )
-    termination_record: Mapped["TerminationRecord | None"] = relationship(
+    termination_records: Mapped[list["TerminationRecord"]] = relationship(
         back_populates="exam_session"
     )
     identity_overrides: Mapped[list["IdentityVerificationOverrideRequest"]] = relationship(
@@ -1077,11 +1077,16 @@ class TerminationRecord(Base):
             "lms_callback_completed_at IS NULL OR lms_callback_sent_at IS NULL OR lms_callback_completed_at >= lms_callback_sent_at",
             name="ck_termination_lms_callback_order",
         ),
+        Index(
+            "ix_termination_records_exam_session_created",
+            "exam_session_id",
+            "created_at",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     exam_session_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("exam_sessions.id", ondelete="RESTRICT"), nullable=False, unique=True
+        ForeignKey("exam_sessions.id", ondelete="RESTRICT"), nullable=False
     )
     triggering_flag_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("flags.id", ondelete="RESTRICT"), nullable=True
@@ -1106,7 +1111,7 @@ class TerminationRecord(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
-    exam_session: Mapped[ExamSession] = relationship(back_populates="termination_record")
+    exam_session: Mapped[ExamSession] = relationship(back_populates="termination_records")
     triggering_flag: Mapped[Flag] = relationship(back_populates="termination_records")
 
 

@@ -63,7 +63,12 @@ _ALLOWED: Final[dict[SessionStatus, frozenset[SessionStatus]]] = {
     SessionStatus.TERMINATED: frozenset(
         {SessionStatus.UNDER_REVIEW, SessionStatus.REINSTATED}
     ),
-    SessionStatus.REINSTATED: frozenset({SessionStatus.UNDER_REVIEW}),
+    # ``REINSTATED → TERMINATED`` enables append-only re-termination if
+    # another termination-triggering violation occurs after reinstatement
+    # (see Step 4, Part B-3).
+    SessionStatus.REINSTATED: frozenset(
+        {SessionStatus.UNDER_REVIEW, SessionStatus.TERMINATED}
+    ),
     # UNDER_REVIEW is terminal from the engine's perspective.
     SessionStatus.UNDER_REVIEW: frozenset(),
 }

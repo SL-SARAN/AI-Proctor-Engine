@@ -447,6 +447,9 @@ class TestStateMachine:
         assert SessionStatus.UNDER_REVIEW in allowed_targets(
             SessionStatus.ACTIVE
         )
+        assert SessionStatus.TERMINATED in allowed_targets(
+            SessionStatus.REINSTATED
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -394,3 +394,111 @@ def test_rejected_transition_keeps_flag_without_error_count_bump(
         finally:
             db.close()
             engine.dispose()
+
+
+def test_reinstated_session_reterminates_with_append_only_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full append-only re-termination cycle:
+    ACTIVE -> TERMINATED (term1, flag1) -> REINSTATED (overturned) ->
+    reconnect -> TERMINATED (term2, flag2), keeping term1 untouched."""
+    workers_seen: list[FlagPersistenceWorker] = []
+    orig_start = FlagPersistenceWorker.start
+
+    def _track_start(self: FlagPersistenceWorker) -> None:
+        workers_seen.append(self)
+        orig_start(self)
+
+    monkeypatch.setattr(FlagPersistenceWorker, "start", _track_start)
+
+    engine, _SessionLocal, db, exam_session, learner_token, proctor_token, client = _build_env()
+    sub = ["proctoring-v1", f"proctoring-v1.{learner_token}"]
+    try:
+        # 1. First termination.
+        with client.websocket_connect("/ws", subprotocols=sub) as ws1:
+            ready1 = ws1.receive_json()
+            assert ready1["type"] == "session_ready"
+            assert ready1["payload"]["status"] == "active"
+
+            for _ in range(3):
+                ws1.send_json(_env_light(str(exam_session.id), face_count=2))
+                assert ws1.receive_json()["type"] == "ack"
+
+            flags1 = _wait_for_flags(db, exam_session.id, min_count=1)
+            assert len(flags1) == 1
+            flag1_id = flags1[0].id
+
+            ks1 = ws1.receive_json()
+            assert ks1["type"] == "kill_switch"
+            assert ks1["payload"]["flag_id"] == str(flag1_id)
+
+        db.expire_all()
+        assert db.get(ExamSession, exam_session.id).status == SessionStatus.TERMINATED
+        terms1 = (
+            db.query(TerminationRecord)
+            .filter_by(exam_session_id=exam_session.id)
+            .all()
+        )
+        assert len(terms1) == 1
+        term1_id = terms1[0].id
+        assert terms1[0].triggering_flag_id == flag1_id
+
+        # 2. Proctor overturns flag1 -> REINSTATED.
+        resp = client.post(
+            f"/admin/flags/{flag1_id}/review",
+            headers={"Authorization": f"Bearer {proctor_token}"},
+            json={"decision": "overturned", "notes": "first flag overturned"},
+        )
+        assert resp.status_code == 201
+        assert resp.json()["session_status"] == "reinstated"
+
+        # 3. Reconnect while REINSTATED and trigger a second termination.
+        with client.websocket_connect("/ws", subprotocols=sub) as ws2:
+            ready2 = ws2.receive_json()
+            assert ready2["type"] == "session_ready"
+            assert ready2["payload"]["status"] == "reinstated"
+
+            for _ in range(3):
+                ws2.send_json(_env_light(str(exam_session.id), face_count=2))
+                assert ws2.receive_json()["type"] == "ack"
+
+            flags2 = _wait_for_flags(db, exam_session.id, min_count=2)
+            assert len(flags2) == 2
+            flag2_id = [f.id for f in flags2 if f.id != flag1_id][0]
+
+            ks2 = ws2.receive_json()
+            assert ks2["type"] == "kill_switch"
+            assert ks2["payload"]["reason"] == "second_person"
+            assert ks2["payload"]["flag_id"] == str(flag2_id)
+
+        # 4. Assert append-only history, untouched term1, zero worker errors, and 4003 on reconnect.
+        assert all(w.error_count == 0 for w in workers_seen)
+
+        db.expire_all()
+        reloaded = db.get(ExamSession, exam_session.id)
+        assert reloaded is not None
+        assert reloaded.status == SessionStatus.TERMINATED
+        assert len(reloaded.termination_records) == 2
+
+        terms2 = (
+            db.query(TerminationRecord)
+            .filter_by(exam_session_id=exam_session.id)
+            .all()
+        )
+        assert len(terms2) == 2
+        by_id = {t.id: t for t in terms2}
+        assert term1_id in by_id
+        assert by_id[term1_id].triggering_flag_id == flag1_id
+        second_terms = [t for t in terms2 if t.id != term1_id]
+        assert len(second_terms) == 1
+        assert second_terms[0].triggering_flag_id == flag2_id
+        assert second_terms[0].reason == "second_person"
+
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect("/ws", subprotocols=sub) as ws3:
+                ws3.receive_json()
+        assert exc_info.value.code == 4003
+        assert exc_info.value.reason == "Session not found or in terminal state."
+    finally:
+        db.close()
+        engine.dispose()

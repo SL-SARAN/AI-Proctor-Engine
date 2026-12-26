@@ -372,38 +372,20 @@ class FlagPersistenceWorker:
         SQLAlchemy ``before_update`` listener
         (``reject_termination_record_update`` in ``models.py``) and the
         PostgreSQL ``termination_record_immutable`` trigger both reject
-        ``UPDATE`` and ``DELETE``.  While ``exam_session_id`` remains
-        unique (until Part B-3 drops the constraint and enables
-        append-only re-termination), an existing row must never be
-        updated.  If a record already exists or ``apply_transition``
-        rejects the move (e.g. session already ``TERMINATED`` or
-        ``UNDER_REVIEW``), we log a warning and commit only the flag
-        without raising, bumping ``error_count``, or firing the
-        kill-switch callback.
+        ``UPDATE`` and ``DELETE``.  Every allowed transition to
+        ``TERMINATED`` (including re-termination from ``REINSTATED``)
+        appends a new ``TerminationRecord`` linked to the triggering
+        flag.  If ``apply_transition`` rejects the move (e.g. session
+        already ``TERMINATED`` or ``UNDER_REVIEW``), we discard the
+        staged record, log a warning, and commit only the flag without
+        raising, bumping ``error_count``, or firing the kill-switch
+        callback.
 
         The kill-switch callback is invoked last, after the transaction
         commits.  If the callback raises, we log and continue — the
         record is the durable evidence; callback failure is not a
         persistence failure.
         """
-        existing = (
-            db.query(TerminationRecord)
-            .filter(TerminationRecord.exam_session_id == exam_session.id)
-            .one_or_none()
-        )
-        if existing is not None:
-            logger.warning(
-                "FlagPersistenceWorker: termination record %s already exists "
-                "for session %s (status=%s) on flag %s; keeping flag only.",
-                existing.id,
-                exam_session.id,
-                exam_session.status.value,
-                flag.id,
-            )
-            db.commit()
-            db.refresh(flag)
-            return
-
         termination = TerminationRecord(
             exam_session_id=exam_session.id,
             triggering_flag_id=flag.id,
