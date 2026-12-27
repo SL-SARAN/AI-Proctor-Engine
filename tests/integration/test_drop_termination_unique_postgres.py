@@ -140,7 +140,7 @@ def test_drop_termination_session_unique_migration_on_populated_postgres() -> No
             conn.execute(
                 text(
                     "ALTER TABLE termination_records "
-                    "ADD CONSTRAINT termination_records_exam_session_id_key "
+                    "ADD CONSTRAINT uq_custom_legacy_termination_session "
                     "UNIQUE (exam_session_id)"
                 )
             )
@@ -151,7 +151,7 @@ def test_drop_termination_session_unique_migration_on_populated_postgres() -> No
                     "AND contype = 'u'"
                 )
             ).fetchall()
-            assert [r[0] for r in pre] == ["termination_records_exam_session_id_key"]
+            assert [r[0] for r in pre] == ["uq_custom_legacy_termination_session"]
 
         # Upgrade to 20261226_0004 on populated DB.
         command.upgrade(config, "20261226_0004")

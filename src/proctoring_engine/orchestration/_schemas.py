@@ -51,7 +51,7 @@ class ErrorBody(BaseModel):
 
     Closed (not free-form) so the integration test suite can assert on
     the code in the response body.  The :class:`code` values are
-    defined in :mod:`proctoring_engine.orchestration._routes`.
+    defined in :mod:`proctoring_engine.orchestration._errors`.
     """
 
     model_config = _CLOSED_CONFIG

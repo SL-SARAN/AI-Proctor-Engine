@@ -8,13 +8,23 @@ in-memory SQLite database with ``StaticPool`` and ``PRAGMA foreign_keys=ON``:
    ``TerminationRecord``, and ``ExamSession.status = TERMINATED`` transition
    together in one transaction, so reconnecting closes with 4003 and an
    ``overturned`` proctor review returns ``session_status: "reinstated"``.
-2. ``test_frames_after_kill_switch_on_live_socket`` —
-   records current STEP_C behavior when frames are sent on the same live
-   socket after a kill-switch has already fired (not yet changed).
-3. ``test_rejected_transition_keeps_flag_without_error_count_bump`` —
+2. ``test_frames_after_kill_switch_ignored_and_closed_on_ack`` —
+   confirms post-kill-switch telemetry frames are silently ignored, a matching
+   ``kill_switch_ack`` is acked and closes with 4003, and immutable
+   ``TerminationDeliveryEvent`` rows record ``SENT`` and ``ACKNOWLEDGED``.
+3. ``test_kill_switch_closes_after_grace_timeout_without_ack`` —
+   confirms the server closes with 4003 when no ``kill_switch_ack`` arrives
+   before the grace timeout.
+4. ``test_non_matching_kill_switch_ack_does_not_cancel_grace_or_close`` —
+   confirms a bogus/stale ``flag_id`` in ``kill_switch_ack`` leaves the grace
+   timer active so the real ack can still arrive and record ``ACKNOWLEDGED``.
+5. ``test_rejected_transition_keeps_flag_without_error_count_bump`` —
    confirms that when a termination-triggering decision lands on a session
    already in ``TERMINATED`` or ``UNDER_REVIEW``, the flag is kept, no
    exception is raised, ``error_count`` stays 0, and a warning is logged.
+6. ``test_reinstated_session_reterminates_with_append_only_history`` —
+   confirms ``ACTIVE -> TERMINATED -> REINSTATED -> TERMINATED`` appends a
+   second ``TerminationRecord`` without touching the first.
 """
 
 from __future__ import annotations
@@ -431,7 +441,12 @@ def test_rejected_transition_keeps_flag_without_error_count_bump(
             assert worker.error_count == 0
             assert worker.persisted_count == 1
             assert ks_calls == []
-            assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+            assert any(
+                rec.levelno == logging.WARNING
+                and "cannot transition session" in rec.getMessage()
+                and str(exam_session.id) in rec.getMessage()
+                for rec in caplog.records
+            )
 
             db.expire_all()
             reloaded = db.get(ExamSession, exam_session.id)
@@ -442,6 +457,78 @@ def test_rejected_transition_keeps_flag_without_error_count_bump(
         finally:
             db.close()
             engine.dispose()
+
+
+def test_non_matching_kill_switch_ack_does_not_cancel_grace_or_close() -> None:
+    """A stale/wrong flag_id in kill_switch_ack must NOT cancel the grace timer
+    or close the socket prematurely; the real ack can still arrive and record
+    DeliveryStatus.ACKNOWLEDGED."""
+    engine, _SessionLocal, db, exam_session, learner_token, _proctor_token, client = _build_env(
+        kill_switch_close_grace_seconds=0.5,
+    )
+    sub = ["proctoring-v1", f"proctoring-v1.{learner_token}"]
+    try:
+        with client.websocket_connect("/ws", subprotocols=sub) as ws:
+            assert ws.receive_json()["type"] == "session_ready"
+
+            for _ in range(3):
+                ws.send_json(_env_light(str(exam_session.id), face_count=2))
+                assert ws.receive_json()["type"] == "ack"
+
+            flags = _wait_for_flags(db, exam_session.id, min_count=1)
+            real_flag_id = str(flags[0].id)
+            ks = ws.receive_json()
+            assert ks["type"] == "kill_switch"
+            assert ks["payload"]["flag_id"] == real_flag_id
+
+            # Bogus flag_id: acked, but must NOT close or cancel grace timer.
+            ws.send_json(
+                {
+                    "type": "kill_switch_ack",
+                    "session_id": str(exam_session.id),
+                    "captured_at": datetime.now(timezone.utc).isoformat(),
+                    "payload": {"flag_id": "wrong-id", "answered_questions": 1},
+                }
+            )
+            bogus_ack = ws.receive_json()
+            assert bogus_ack["type"] == "ack"
+            assert bogus_ack["payload"]["seq"] == 3
+
+            # Real flag_id arrives afterwards: records ACKNOWLEDGED and closes 4003.
+            ws.send_json(
+                {
+                    "type": "kill_switch_ack",
+                    "session_id": str(exam_session.id),
+                    "captured_at": datetime.now(timezone.utc).isoformat(),
+                    "payload": {"flag_id": real_flag_id, "answered_questions": 7},
+                }
+            )
+            real_ack = ws.receive_json()
+            assert real_ack["type"] == "ack"
+            assert real_ack["payload"]["seq"] == 4
+
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws.receive_json()
+            assert exc_info.value.code == 4003
+            assert exc_info.value.reason == "Session terminated."
+
+        db.expire_all()
+        terms = db.query(TerminationRecord).filter_by(exam_session_id=exam_session.id).all()
+        assert len(terms) == 1
+        events = (
+            db.query(TerminationDeliveryEvent)
+            .filter_by(termination_record_id=terms[0].id)
+            .order_by(TerminationDeliveryEvent.occurred_at)
+            .all()
+        )
+        assert [(e.channel, e.status) for e in events] == [
+            ("client", DeliveryStatus.SENT),
+            ("client", DeliveryStatus.ACKNOWLEDGED),
+        ]
+        assert events[1].answered_questions == 7
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_reinstated_session_reterminates_with_append_only_history(

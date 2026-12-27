@@ -37,7 +37,8 @@ def upgrade() -> None:
                 answered_questions INTEGER,
                 detail VARCHAR(512),
                 occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                CONSTRAINT ck_termination_delivery_event_channel CHECK (channel IN ('client', 'lms'))
+                CONSTRAINT ck_termination_delivery_event_channel CHECK (channel IN ('client', 'lms')),
+                CONSTRAINT ck_termination_delivery_event_answered_nonnegative CHECK (answered_questions IS NULL OR answered_questions >= 0)
             )
             """
         )
@@ -94,6 +95,10 @@ def upgrade() -> None:
             sa.CheckConstraint(
                 "channel IN ('client', 'lms')",
                 name="ck_termination_delivery_event_channel",
+            ),
+            sa.CheckConstraint(
+                "answered_questions IS NULL OR answered_questions >= 0",
+                name="ck_termination_delivery_event_answered_nonnegative",
             ),
         )
         op.create_index(

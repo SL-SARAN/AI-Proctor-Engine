@@ -119,7 +119,9 @@ class TestFlagPersistenceWorker:
         mock_persist.assert_called_once_with(
             db, item.decision, exam_session=session
         )
-        db.commit.assert_called_once()
+        # persist_flag_decision(..., commit=True) owns commit/refresh for
+        # non-terminating flags; the worker must not commit a second time.
+        db.commit.assert_not_called()
         db.close.assert_called_once()
 
     @patch("proctoring_engine.orchestration._flag_persistence_worker.persist_flag_decision")
@@ -181,7 +183,7 @@ class TestFlagPersistenceWorker:
         assert worker.persisted_count == 1
         assert worker.error_count == 0
         mock_persist.assert_called_once()
-        db.commit.assert_called_once()
+        db.commit.assert_not_called()
 
     def test_persist_failure_increments_error_count(self) -> None:
         """If flag persistence raises, the error is caught, the DB

@@ -173,7 +173,8 @@ def persist_flag_decision(
     try:
         db.flush()  # populate flag.id before the FlagTelemetryEvent links
     except IntegrityError as exc:
-        print("ORIG:", exc.orig); db.rollback()
+        if commit:
+            db.rollback()
         raise FlagPersistenceError(
             "Flag insert violated an integrity constraint", original=exc
         ) from exc
@@ -190,7 +191,8 @@ def persist_flag_decision(
     try:
         db.flush()
     except IntegrityError as exc:
-        db.rollback()
+        if commit:
+            db.rollback()
         raise FlagPersistenceError(
             "FlagTelemetryEvent link violated a uniqueness / FK constraint",
             original=exc,

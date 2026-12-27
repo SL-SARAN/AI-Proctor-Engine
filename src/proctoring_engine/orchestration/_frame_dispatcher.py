@@ -453,9 +453,6 @@ class FrameDispatcher:
         )
         from proctoring_engine.fusion._types import FlagDecision
         from proctoring_engine.inference._types import ConfidenceInterval
-        import uuid as _uuid
-
-        telemetry_event_id = _uuid.uuid4()
 
         decision = FlagDecision(
             rule_code=RULE_IDENTITY_CHECK_UNAVAILABLE,
@@ -468,11 +465,14 @@ class FrameDispatcher:
                     "override exists, mandatory review required"
                 ),
             },
-            contributing_event_ids=(telemetry_event_id,),
+            contributing_event_ids=(),
         )
 
-        # Push directly to the decision queue (same as _dispatch_event does)
-        self._decision_queue.put_nowait(decision)
+        # Enqueue as a PersistedFlag with no backing BufferedEvent so the
+        # FlagPersistenceWorker can persist it without a dangling FK.
+        self.flag_decisions.put_nowait(
+            PersistedFlag(decision=decision, contributing_events=())
+        )
         logger.info(
             "Emitted identity_check_unavailable flag for session %s.",
             self._config.context.exam_session_id,

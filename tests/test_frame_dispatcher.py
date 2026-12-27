@@ -221,6 +221,29 @@ class TestDispatcherLifecycle:
         dispatcher.stop()
         dispatcher.stop()  # No-op
 
+    def test_identity_unavailable_flag_enqueues_persisted_flag(self) -> None:
+        """Starting a dispatcher with identity_backend_unavailable=True
+        must enqueue a valid PersistedFlag without crashing."""
+        config = FrameDispatcherConfig(
+            policy_snapshot=_make_policy(),
+            context=_make_context(),
+            identity_backend_unavailable=True,
+        )
+        buf = TelemetryEventBuffer(maxlen=128)
+        dispatcher = FrameDispatcher(config=config, event_buffer=buf)
+        dispatcher.start()
+        try:
+            item = dispatcher.flag_decisions.get(timeout=1.0)
+        finally:
+            dispatcher.stop()
+
+        assert isinstance(item, PersistedFlag)
+        assert item.decision.rule_code == "identity_check_unavailable"
+        assert item.decision.severity == "medium"
+        assert item.decision.triggered_termination is False
+        assert item.decision.contributing_event_ids == ()
+        assert item.contributing_events == ()
+
 
 class TestLightFrameDispatch:
     """TelemetryLight → FacePresenceResult → process_face_presence."""

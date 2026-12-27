@@ -156,6 +156,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     http_client: httpx.AsyncClient | None = None
 
+    # ---- Database session factory --------------------------------------
+    # Install the production SessionLocal factory unless a caller/test
+    # already installed a custom one before lifespan startup.
+    if _db_session_factory is _unconfigured_session_factory:
+        from proctoring_engine.database import SessionLocal
+
+        install_db_session_factory(SessionLocal)
+
     # ---- LTI + WebSocket layer -----------------------------------------
     try:
         settings = get_lti_settings()

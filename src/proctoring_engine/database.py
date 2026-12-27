@@ -36,7 +36,7 @@ def get_session() -> Generator[Session, None, None]:
 
 
 def install_postgres_immutability(database_engine: Engine) -> None:
-    """Install the database-level guard that makes termination records append-only."""
+    """Install database-level guards that make append-only audit tables immutable."""
 
     if database_engine.dialect.name != "postgresql":
         return
@@ -62,6 +62,29 @@ def install_postgres_immutability(database_engine: Engine) -> None:
                 CREATE TRIGGER termination_record_immutable
                 BEFORE UPDATE OR DELETE ON termination_records
                 FOR EACH ROW EXECUTE FUNCTION prevent_termination_record_mutation();
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                CREATE OR REPLACE FUNCTION prevent_termination_delivery_event_mutation()
+                RETURNS trigger AS $$
+                BEGIN
+                    RAISE EXCEPTION 'termination delivery events are immutable';
+                END;
+                $$ LANGUAGE plpgsql;
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                DROP TRIGGER IF EXISTS termination_delivery_event_immutable
+                ON termination_delivery_events;
+                CREATE TRIGGER termination_delivery_event_immutable
+                BEFORE UPDATE OR DELETE ON termination_delivery_events
+                FOR EACH ROW EXECUTE FUNCTION prevent_termination_delivery_event_mutation();
                 """
             )
         )

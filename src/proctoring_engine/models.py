@@ -1132,6 +1132,10 @@ class TerminationDeliveryEvent(Base):
             "channel IN ('client', 'lms')",
             name="ck_termination_delivery_event_channel",
         ),
+        CheckConstraint(
+            "answered_questions IS NULL OR answered_questions >= 0",
+            name="ck_termination_delivery_event_answered_nonnegative",
+        ),
         Index(
             "ix_termination_delivery_events_record_occurred",
             "termination_record_id",

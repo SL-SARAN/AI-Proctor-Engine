@@ -17,10 +17,9 @@ Server → client envelope shape (``docs/02-ingestion-layer-design.md`` §4)::
 - The kill-switch message carries the ``flag_id`` so the client can
   echo it in the acknowledgement. The server matches the ack to
   the correct ``TerminationRecord`` via the delivery service
-  state machine; the orchestration layer is the one that writes
-  ``TerminationRecord.client_acknowledged_at`` (the actual column
-  name on the ORM model — the docs/06 narrative uses
-  ``kill_switch_ack_at`` as a conceptual shorthand).
+  state machine and appends immutable ``TerminationDeliveryEvent``
+  rows for ``sent``, ``acknowledged``, and ``failed`` transitions
+  so ``TerminationRecord`` itself stays strictly immutable.
 - Acknowledgements are per-frame: every ingested envelope gets a
   monotonically-increasing ``seq`` back so the client can detect
   missed acks and re-send.  This is belt-and-suspenders alongside the
@@ -252,6 +251,11 @@ class TelemetryEventBuffer:
         self._lock = threading.Lock()
         self._seq = 0
         self._dropped = 0
+
+    @property
+    def maxlen(self) -> int:
+        """Maximum number of events the buffer holds."""
+        return self._buf.maxlen if self._buf.maxlen is not None else 4096
 
     @property
     def dropped_count(self) -> int:

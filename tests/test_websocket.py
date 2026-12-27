@@ -219,9 +219,12 @@ def event_buffer() -> TelemetryEventBuffer:
 @pytest.fixture()
 def ws_app(settings, test_db, event_buffer) -> FastAPI:
     """Build a test FastAPI app with the WebSocket router mounted."""
+    ws_session_factory = sessionmaker(
+        bind=test_db.get_bind(), expire_on_commit=False
+    )
     deps = _WsRouterDeps(
         settings=settings,
-        get_db=lambda: test_db,
+        get_db=lambda: ws_session_factory(),
         event_buffer=event_buffer,
         heartbeat_interval_seconds=300,  # Long interval to avoid heartbeat in tests.
         heartbeat_timeout_seconds=300,
@@ -1264,6 +1267,106 @@ class TestWebSocketMessageDispatch:
             ))
             ack = ws.receive_json()
             assert ack["payload"]["seq"] == 0
+
+    def test_client_ping_replies_pong_without_4006(
+        self, ws_client, learner_token, exam_session
+    ):
+        """A client-initiated ``{"type": "ping"}`` receives ``{"type": "pong"}``
+        and does not close the connection with 4006 or bump ack seq."""
+        with ws_client.websocket_connect("/ws", subprotocols=_subprotocols_for(learner_token)) as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "session_ready"
+            ws.send_json({"type": "ping"})
+            pong = ws.receive_json()
+            assert pong == {"type": "pong"}
+            ws.send_json(_envelope(
+                "browser_event",
+                {"event_type": "focus"},
+                session_id=str(exam_session.id),
+            ))
+            ack = ws.receive_json()
+            assert ack["type"] == "ack"
+            assert ack["payload"]["seq"] == 0
+
+    def test_concurrent_sessions_have_isolated_event_buffers(
+        self,
+        ws_client,
+        settings,
+        test_db,
+        participant,
+        active_policy,
+        monkeypatch,
+    ):
+        """Two simultaneous WebSocket connections receive distinct per-connection
+        TelemetryEventBuffers so buffered events never cross-contaminate."""
+        from proctoring_engine.orchestration._frame_dispatcher import FrameDispatcher
+
+        captured_buffers: dict[str, TelemetryEventBuffer] = {}
+        orig_init = FrameDispatcher.__init__
+
+        def _capture_init(self, *, config, event_buffer):
+            captured_buffers[str(config.context.exam_session_id)] = event_buffer
+            orig_init(self, config=config, event_buffer=event_buffer)
+
+        # Keep dispatcher threads from draining before we inspect the buffers.
+        monkeypatch.setattr(FrameDispatcher, "__init__", _capture_init)
+        monkeypatch.setattr(FrameDispatcher, "start", lambda self: None)
+        monkeypatch.setattr(FrameDispatcher, "stop", lambda self, timeout=5.0: None)
+
+        s1 = ExamSession(
+            participant_id=participant.id,
+            policy_config_id=active_policy.id,
+            lti_issuer="https://lms.example.edu",
+            lti_context_id="course-1:exam-1",
+            exam_reference="exam-1",
+            attempt_reference=str(uuid.uuid4()),
+            status=SessionStatus.PENDING,
+            consent_recorded_at=NOW,
+            started_at=NOW,
+        )
+        s2 = ExamSession(
+            participant_id=participant.id,
+            policy_config_id=active_policy.id,
+            lti_issuer="https://lms.example.edu",
+            lti_context_id="course-1:exam-1",
+            exam_reference="exam-1",
+            attempt_reference=str(uuid.uuid4()),
+            status=SessionStatus.PENDING,
+            consent_recorded_at=NOW,
+            started_at=NOW,
+        )
+        test_db.add_all([s1, s2])
+        test_db.commit()
+
+        tok1 = issue_session_token(
+            participant.id, s1.id, AppRole.LEARNER, settings=settings, now=NOW
+        )
+        tok2 = issue_session_token(
+            participant.id, s2.id, AppRole.LEARNER, settings=settings, now=NOW
+        )
+
+        with ws_client.websocket_connect("/ws", subprotocols=_subprotocols_for(tok1)) as ws1:
+            assert ws1.receive_json()["type"] == "session_ready"
+            with ws_client.websocket_connect("/ws", subprotocols=_subprotocols_for(tok2)) as ws2:
+                assert ws2.receive_json()["type"] == "session_ready"
+
+                ws1.send_json(_envelope(
+                    "browser_event", {"event_type": "blur"}, session_id=str(s1.id)
+                ))
+                assert ws1.receive_json()["type"] == "ack"
+                ws2.send_json(_envelope(
+                    "browser_event", {"event_type": "focus"}, session_id=str(s2.id)
+                ))
+                assert ws2.receive_json()["type"] == "ack"
+
+                buf1 = captured_buffers[str(s1.id)]
+                buf2 = captured_buffers[str(s2.id)]
+                assert buf1 is not buf2
+
+                ev1 = buf1.drain()
+                ev2 = buf2.drain()
+                assert [e.message.session_id for e in ev1] == [str(s1.id)]
+                assert [e.message.session_id for e in ev2] == [str(s2.id)]
 
     def test_events_buffered(
         self, ws_client, learner_token, exam_session, event_buffer

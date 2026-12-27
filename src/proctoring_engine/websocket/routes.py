@@ -324,114 +324,114 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
             return
 
         # ------------------------------------------------------------------
-        # 3. Verify the session exists and is connectable
+        # 3. Verify the session exists, is connectable, and check identity
         # ------------------------------------------------------------------
         db = deps.get_db()
-        exam_session = _lookup_session(db, claims.session_id)
-        if exam_session is None:
-            await websocket.close(
-                code=WS_CLOSE_SESSION_INVALID,
-                reason="Session not found or in terminal state.",
-            )
-            return
-
-        if exam_session.consent_recorded_at is None:
-            await websocket.close(
-                code=WS_CLOSE_CONSENT_REQUIRED,
-                reason="Consent has not been recorded for this session.",
-            )
-            return
-
-        # ------------------------------------------------------------------
-        # 4. Attempt identity backend construction after validation
-        # ------------------------------------------------------------------
-        from proctoring_engine.inference.identity_match import (
-            FaceRecognitionBackend,
-        )
-        from proctoring_engine.models import (
-            IdentityVerificationStatus,
-            IdentityVerificationOverrideRequest,
-            OverrideRequestStatus,
-        )
-        from sqlalchemy import select
-
-        identity_backend_available = False
-        valid_override_exists = False
         identity_backend_unavailable = False  # Signal to dispatcher
-
         try:
-            # Attempt to construct the identity backend
-            FaceRecognitionBackend()
-            identity_backend_available = True
-        except ImportError:
-            # face_recognition library not available
+            exam_session = _lookup_session(db, claims.session_id)
+            if exam_session is None:
+                await websocket.close(
+                    code=WS_CLOSE_SESSION_INVALID,
+                    reason="Session not found or in terminal state.",
+                )
+                return
+
+            if exam_session.consent_recorded_at is None:
+                await websocket.close(
+                    code=WS_CLOSE_CONSENT_REQUIRED,
+                    reason="Consent has not been recorded for this session.",
+                )
+                return
+
+            # --------------------------------------------------------------
+            # 4. Attempt identity backend construction after validation
+            # --------------------------------------------------------------
+            from proctoring_engine.inference.identity_match import (
+                FaceRecognitionBackend,
+            )
+            from proctoring_engine.models import (
+                IdentityVerificationStatus,
+                IdentityVerificationOverrideRequest,
+                OverrideRequestStatus,
+            )
+            from sqlalchemy import select
+
             identity_backend_available = False
-            # Check for valid approved override
-            stmt = select(IdentityVerificationOverrideRequest).where(
-                IdentityVerificationOverrideRequest.exam_session_id == exam_session.id,
-                IdentityVerificationOverrideRequest.status == OverrideRequestStatus.APPROVED,
-                IdentityVerificationOverrideRequest.valid_from <= func.now(),
-                IdentityVerificationOverrideRequest.valid_until >= func.now(),
-            )
-            override_result = db.execute(stmt).scalar_one_or_none()
-            valid_override_exists = override_result is not None
+            valid_override_exists = False
 
-        # Handle the three cases based on identity backend availability and override status
-        if identity_backend_available:
-            # Case 1: Backend available - proceed normally
-            _activate_session(db, exam_session)
-            # Note: identity_verification_status will be set to PENDING_CHECK by default
-            # and updated to VERIFIED/FAILED_TO_MATCH by the aggregator later
-        elif valid_override_exists:
-            # Case 2: Backend unavailable but valid override exists
-            exam_session.identity_verification_status = IdentityVerificationStatus.UNAVAILABLE
-            _activate_session(db, exam_session)
-            # Signal to the dispatcher that identity backend is unavailable
-            # so it emits the mandatory-review flag
-            identity_backend_unavailable = True
-        else:
-            # Case 3: Backend unavailable and no valid override
-            # Transition session to TERMINATED with specific reason
-            exam_session.status = SessionStatus.TERMINATED
-            # We need to add a termination reason column or use existing mechanism
-            # Looking at TerminationRecord, it has a 'reason' field
-            # But we need to create a TerminationRecord entry
-            from proctoring_engine.models import TerminationRecord
-            termination_record = TerminationRecord(
-                exam_session_id=exam_session.id,
-                triggering_flag_id=None,  # No flag triggered this termination
-                reason="identity_backend_unavailable_no_override",
-                client_delivery_status=DeliveryStatus.SENT,  # We're about to send the close
-                lms_delivery_status=DeliveryStatus.SENT,
-            )
-            db.add(termination_record)
-            db.commit()
+            try:
+                # Attempt to construct the identity backend
+                FaceRecognitionBackend()
+                identity_backend_available = True
+            except ImportError:
+                # face_recognition library not available
+                identity_backend_available = False
+                # Check for valid approved override
+                stmt = select(IdentityVerificationOverrideRequest).where(
+                    IdentityVerificationOverrideRequest.exam_session_id == exam_session.id,
+                    IdentityVerificationOverrideRequest.status == OverrideRequestStatus.APPROVED,
+                    IdentityVerificationOverrideRequest.valid_from <= func.now(),
+                    IdentityVerificationOverrideRequest.valid_until >= func.now(),
+                )
+                override_result = db.execute(stmt).scalar_one_or_none()
+                valid_override_exists = override_result is not None
 
-            # Structured observability log line at INFO level.
-            #
-            # This is the one explicit signal that fires when this path
-            # is hit.  It is distinguishable from generic termination
-            # messages because it carries the specific ``reason``
-            # field — searchable and filterable in the standard
-            # platform log aggregator.  No metrics or alerting
-            # pipeline is built here; that work is tracked under
-            # DEPLOYMENT.md §7 (observability), which remains
-            # unimplemented.
-            logger.warning(
-                "termination.session_blocked session_id=%s reason=%s "
-                "detail=%s",
-                str(exam_session.id),
-                "identity_backend_unavailable_no_override",
-                "identity backend could not be constructed and no "
-                "IdentityVerificationOverrideRequest covers this session",
-            )
+            # Handle the three cases based on identity backend availability and override status
+            if identity_backend_available:
+                # Case 1: Backend available - proceed normally
+                _activate_session(db, exam_session)
+                # Note: identity_verification_status will be set to PENDING_CHECK by default
+                # and updated to VERIFIED/FAILED_TO_MATCH by the aggregator later
+            elif valid_override_exists:
+                # Case 2: Backend unavailable but valid override exists
+                exam_session.identity_verification_status = IdentityVerificationStatus.UNAVAILABLE
+                _activate_session(db, exam_session)
+                # Signal to the dispatcher that identity backend is unavailable
+                # so it emits the mandatory-review flag
+                identity_backend_unavailable = True
+            else:
+                # Case 3: Backend unavailable and no valid override
+                # Transition session to TERMINATED with specific reason
+                exam_session.status = SessionStatus.TERMINATED
+                from proctoring_engine.models import TerminationRecord
+                termination_record = TerminationRecord(
+                    exam_session_id=exam_session.id,
+                    triggering_flag_id=None,  # No flag triggered this termination
+                    reason="identity_backend_unavailable_no_override",
+                    client_delivery_status=DeliveryStatus.SENT,  # We're about to send the close
+                    lms_delivery_status=DeliveryStatus.SENT,
+                )
+                db.add(termination_record)
+                db.commit()
 
-            # Close WebSocket with specific close code
-            await websocket.close(
-                code=WS_CLOSE_IDENTITY_BACKEND_UNAVAILABLE,
-                reason="Identity backend unavailable and no valid override exists.",
-            )
-            return
+                # Structured observability log line at WARNING level.
+                logger.warning(
+                    "termination.session_blocked session_id=%s reason=%s "
+                    "detail=%s",
+                    str(exam_session.id),
+                    "identity_backend_unavailable_no_override",
+                    "identity backend could not be constructed and no "
+                    "IdentityVerificationOverrideRequest covers this session",
+                )
+
+                # Close WebSocket with specific close code
+                await websocket.close(
+                    code=WS_CLOSE_IDENTITY_BACKEND_UNAVAILABLE,
+                    reason="Identity backend unavailable and no valid override exists.",
+                )
+                return
+
+            # Copy scalar fields before closing the handshake DB session so we
+            # don't hold a pooled connection open for the entire exam or hit
+            # DetachedInstanceError later.
+            session_id_uuid = exam_session.id
+            session_status_value = exam_session.status.value
+            participant_id = exam_session.participant_id
+            exam_reference = exam_session.exam_reference
+            policy_config_id = exam_session.policy_config_id
+        finally:
+            db.close()
 
         delivery = DeliveryService(
             ack_grace_seconds=deps.heartbeat_timeout_seconds,
@@ -479,18 +479,21 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
         )
         context = SessionContext(
             exam_session_id=_uuid.UUID(claims.session_id),
-            participant_id=exam_session.participant_id,
-            exam_reference=exam_session.exam_reference,
-            policy_config_id=exam_session.policy_config_id,
+            participant_id=participant_id,
+            exam_reference=exam_reference,
+            policy_config_id=policy_config_id,
         )
         dispatcher_config = FrameDispatcherConfig(
             policy_snapshot=policy_snapshot,
             context=context,
             identity_backend_unavailable=identity_backend_unavailable,
         )
+        # Per-connection buffer so concurrent exam sessions never steal or
+        # cross-contaminate each other's buffered telemetry events.
+        session_buffer = TelemetryEventBuffer(maxlen=deps.event_buffer.maxlen)
         dispatcher = FrameDispatcher(
             config=dispatcher_config,
-            event_buffer=deps.event_buffer,
+            event_buffer=session_buffer,
         )
 
         # The kill-switch callback runs on the persistence-worker
@@ -540,6 +543,9 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
         kill_switch_state: dict[str, Any] = {
             "sent": False,
             "grace_task": None,
+            "closed": False,
+            "sent_recorded": asyncio.Event(),
+            "delivery_lock": asyncio.Lock(),
         }
 
         kill_switch_drain_task = _start_kill_switch_drain(
@@ -554,8 +560,8 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
         try:
             ready_msg = SessionReadyDeliver(
                 payload=SessionReadyPayload(
-                    session_id=str(exam_session.id),
-                    status=exam_session.status.value,
+                    session_id=str(session_id_uuid),
+                    status=session_status_value,
                 )
             )
             await websocket.send_json(ready_msg.to_json_dict())
@@ -563,7 +569,7 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                 websocket=websocket,
                 claims=claims,
                 delivery=delivery,
-                event_buffer=deps.event_buffer,
+                event_buffer=session_buffer,
                 kill_switch_state=kill_switch_state,
                 get_db=deps.get_db,
             )
@@ -577,10 +583,12 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                 claims.session_id,
             )
         finally:
+            kill_switch_state["closed"] = True
             # Cancel any pending kill-switch close grace timer.
             grace_task = kill_switch_state.get("grace_task")
             if grace_task is not None:
                 grace_task.cancel()
+                kill_switch_state["grace_task"] = None
                 try:
                     await grace_task
                 except asyncio.CancelledError:
@@ -684,7 +692,10 @@ def _record_delivery_event(
             termination = (
                 db.query(TerminationRecord)
                 .filter(TerminationRecord.triggering_flag_id == fid)
-                .order_by(TerminationRecord.created_at.desc())
+                .order_by(
+                    TerminationRecord.created_at.desc(),
+                    TerminationRecord.id.desc(),
+                )
                 .first()
             )
             if termination is None:
@@ -746,6 +757,8 @@ def _start_kill_switch_drain(
     async def _close_after_grace() -> None:
         try:
             await asyncio.sleep(close_grace_seconds)
+            if kill_switch_state is not None and kill_switch_state.get("closed"):
+                return
             logger.info(
                 "Closing WebSocket after kill-switch grace timeout (%.2fs).",
                 close_grace_seconds,
@@ -763,6 +776,8 @@ def _start_kill_switch_drain(
     async def _drain() -> None:
         while True:
             flag_id, reason = await kill_switch_queue.get()
+            if kill_switch_state is not None and kill_switch_state.get("closed"):
+                continue
             try:
                 msg = delivery.prepare_kill_switch(flag_id, reason)
             except Exception:
@@ -770,30 +785,71 @@ def _start_kill_switch_drain(
                     "Failed to prepare kill-switch for flag %s.", flag_id,
                 )
                 continue
+            if kill_switch_state is not None:
+                kill_switch_state["sent"] = True
             try:
                 await websocket.send_json(msg.to_json_dict())
-                logger.info(
-                    "Kill-switch sent for flag %s (reason=%s).",
-                    flag_id, reason,
-                )
-                _record_delivery_event(
-                    get_db,
-                    flag_id=flag_id,
-                    channel="client",
-                    status=DeliveryStatus.SENT,
-                    detail=reason,
-                )
-                if kill_switch_state is not None:
-                    kill_switch_state["sent"] = True
-                    if kill_switch_state.get("grace_task") is None:
-                        kill_switch_state["grace_task"] = asyncio.create_task(
-                            _close_after_grace(),
-                            name="KillSwitchCloseGrace",
-                        )
-            except Exception:
+            except Exception as exc:
+                if kill_switch_state is not None and not kill_switch_state.get("closed"):
+                    kill_switch_state["sent"] = False
                 logger.exception(
                     "Failed to send kill-switch for flag %s; "
                     "WS is likely closed.", flag_id,
+                )
+                await asyncio.to_thread(
+                    _record_delivery_event,
+                    get_db,
+                    flag_id=flag_id,
+                    channel="client",
+                    status=DeliveryStatus.FAILED,
+                    detail=str(exc)[:512],
+                )
+                continue
+            logger.info(
+                "Kill-switch sent for flag %s (reason=%s).",
+                flag_id, reason,
+            )
+            delivery_lock = (
+                kill_switch_state.get("delivery_lock")
+                if kill_switch_state is not None
+                else None
+            )
+            sent_recorded = (
+                kill_switch_state.get("sent_recorded")
+                if kill_switch_state is not None
+                else None
+            )
+            try:
+                if delivery_lock is not None:
+                    async with delivery_lock:
+                        await asyncio.to_thread(
+                            _record_delivery_event,
+                            get_db,
+                            flag_id=flag_id,
+                            channel="client",
+                            status=DeliveryStatus.SENT,
+                            detail=reason,
+                        )
+                else:
+                    await asyncio.to_thread(
+                        _record_delivery_event,
+                        get_db,
+                        flag_id=flag_id,
+                        channel="client",
+                        status=DeliveryStatus.SENT,
+                        detail=reason,
+                    )
+            finally:
+                if sent_recorded is not None:
+                    sent_recorded.set()
+            if (
+                kill_switch_state is not None
+                and not kill_switch_state.get("closed")
+                and kill_switch_state.get("grace_task") is None
+            ):
+                kill_switch_state["grace_task"] = asyncio.create_task(
+                    _close_after_grace(),
+                    name="KillSwitchCloseGrace",
                 )
 
     return asyncio.create_task(_drain(), name="KillSwitchDrain")
@@ -827,6 +883,11 @@ async def _message_loop(
         if raw.get("type") == "pong":
             continue
 
+        # -- Reply to client-initiated ping heartbeats -----------------
+        if raw.get("type") == "ping":
+            await websocket.send_json({"type": "pong"})
+            continue
+
         # -- Parse into typed envelope ---------------------------------
         try:
             message = parse_client_message(raw)
@@ -850,24 +911,56 @@ async def _message_loop(
             flag_id = message.payload.flag_id
             matched = delivery.record_kill_switch_ack(flag_id)
             if matched:
+                if kill_switch_state is not None:
+                    kill_switch_state["closed"] = True
                 logger.info(
                     "Kill-switch ack received for flag %s in session %s.",
                     flag_id,
                     claims.session_id,
                 )
-                _record_delivery_event(
-                    get_db,
-                    flag_id=flag_id,
-                    channel="client",
-                    status=DeliveryStatus.ACKNOWLEDGED,
-                    answered_questions=message.payload.answered_questions,
+                # Wait for the SENT delivery event write to finish so
+                # ACKNOWLEDGED always carries a later timestamp and commit order.
+                sent_recorded = (
+                    kill_switch_state.get("sent_recorded")
+                    if kill_switch_state is not None
+                    else None
                 )
+                if sent_recorded is not None and not sent_recorded.is_set():
+                    try:
+                        await asyncio.wait_for(sent_recorded.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        pass
+                delivery_lock = (
+                    kill_switch_state.get("delivery_lock")
+                    if kill_switch_state is not None
+                    else None
+                )
+                if delivery_lock is not None:
+                    async with delivery_lock:
+                        await asyncio.to_thread(
+                            _record_delivery_event,
+                            get_db,
+                            flag_id=flag_id,
+                            channel="client",
+                            status=DeliveryStatus.ACKNOWLEDGED,
+                            answered_questions=message.payload.answered_questions,
+                        )
+                else:
+                    await asyncio.to_thread(
+                        _record_delivery_event,
+                        get_db,
+                        flag_id=flag_id,
+                        channel="client",
+                        status=DeliveryStatus.ACKNOWLEDGED,
+                        answered_questions=message.payload.answered_questions,
+                    )
             # Always ack the ack to the client.
             ack = delivery.next_ack()
             await websocket.send_json(ack.to_json_dict())
-            # Close the socket cleanly once a kill-switch has been
-            # acknowledged (cancelling the grace timer).
-            if matched or (kill_switch_state and kill_switch_state.get("sent")):
+            # Close the socket cleanly only when the ack matched the pending
+            # kill-switch; stale/bogus flag_ids must leave the grace timer
+            # running so the real ack can still arrive.
+            if matched:
                 grace_task = (
                     kill_switch_state.get("grace_task")
                     if kill_switch_state is not None
@@ -876,6 +969,10 @@ async def _message_loop(
                 if grace_task is not None:
                     grace_task.cancel()
                     kill_switch_state["grace_task"] = None
+                    try:
+                        await grace_task
+                    except asyncio.CancelledError:
+                        pass
                 await websocket.close(
                     code=WS_CLOSE_SESSION_INVALID,
                     reason="Session terminated.",

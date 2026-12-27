@@ -119,7 +119,6 @@ from proctoring_engine.orchestration._schemas import (
     CreateIdentityOverrideRequest,
     CreatePolicyConfigRequest,
     CreateProctorReviewRequest,
-    ErrorBody,
     FlagListResponse,
     FlagReviewResponse,
     IdentityOverrideResponse,
@@ -140,48 +139,6 @@ from proctoring_engine.orchestration._state_machine import (
 
 
 logger = logging.getLogger(__name__)
-
-
-# ---------------------------------------------------------------------------
-# Closed error-code → HTTP status mapping
-# ---------------------------------------------------------------------------
-
-
-#: The closed mapping from closed error code to HTTP status.  Codes
-#: not in this map default to 400 (the conservative choice).  Adding
-#: a code requires adding a row here, in the auth / services
-#: modules, and in the integration test suite.
-_ERROR_HTTP: dict[str, int] = {
-    "internal_token_required": status.HTTP_401_UNAUTHORIZED,
-    "internal_token_invalid": status.HTTP_403_FORBIDDEN,
-    "session_token_required": status.HTTP_401_UNAUTHORIZED,
-    "session_token_invalid": status.HTTP_401_UNAUTHORIZED,
-    "session_token_expired": status.HTTP_401_UNAUTHORIZED,
-    "not_authorized": status.HTTP_403_FORBIDDEN,
-    "session_not_found": status.HTTP_404_NOT_FOUND,
-    "flag_not_found": status.HTTP_404_NOT_FOUND,
-    "policy_not_found": status.HTTP_404_NOT_FOUND,
-    "policy_already_retired": status.HTTP_409_CONFLICT,
-    "invalid_session_transition": status.HTTP_409_CONFLICT,
-    "policy_versioning_error": 422,
-    "exemption_validation_error": 422,
-    "review_transition_error": status.HTTP_409_CONFLICT,
-    "evidence_already_sealed": status.HTTP_409_CONFLICT,
-    "evidence_blob_too_large": 413,
-    "evidence_seal_failed": status.HTTP_500_INTERNAL_SERVER_ERROR,
-    "identity_override_not_found": status.HTTP_404_NOT_FOUND,
-    "self_approval_rejected": status.HTTP_403_FORBIDDEN,
-    "role_unauthorized": status.HTTP_403_FORBIDDEN,
-}
-
-
-def _http_error(code: str, detail: str = "") -> HTTPException:
-    """Build an :class:`HTTPException` with the closed error-code envelope."""
-
-    return HTTPException(
-        status_code=_ERROR_HTTP.get(code, status.HTTP_400_BAD_REQUEST),
-        detail=ErrorBody(code=code, message=detail or code).model_dump(),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -599,6 +556,7 @@ def build_orchestration_router(deps: _OrchestrationDeps) -> APIRouter:
             )
         except OverrideNotFoundError as exc:
             raise _http_error("identity_override_not_found", str(exc)) from exc
+        return IdentityOverrideResponse.from_orm(override)
     # ------------------------------------------------------------------
     # /admin/users/{admin_user_id}/role
     # ------------------------------------------------------------------

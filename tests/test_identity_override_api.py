@@ -248,3 +248,51 @@ def test_identity_override_full_loop(test_setup):
     )
     valid_override_exists = db.execute(ws_check_stmt).scalar_one_or_none() is not None
     assert valid_override_exists is True
+
+
+def test_reject_identity_override_request(test_setup):
+    """POST /admin/identity-override-requests/{id}/reject returns the rejected
+    override response instead of None."""
+    client = test_setup["client"]
+    session = test_setup["session"]
+    token_head_req = test_setup["token_head_req"]
+    token_head_app = test_setup["token_head_app"]
+
+    now = datetime.now(timezone.utc)
+    create_resp = client.post(
+        "/admin/identity-override-requests",
+        headers={"Authorization": f"Bearer {token_head_req}"},
+        json={
+            "exam_session_id": str(session.id),
+            "department": "Computer Science",
+            "reason": "Temporary camera issue",
+            "valid_from": (now - timedelta(minutes=5)).isoformat(),
+            "valid_until": (now + timedelta(hours=1)).isoformat(),
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    override_id = create_resp.json()["id"]
+
+    reject_resp = client.post(
+        f"/admin/identity-override-requests/{override_id}/reject",
+        headers={"Authorization": f"Bearer {token_head_app}"},
+    )
+    assert reject_resp.status_code == 200, reject_resp.text
+    rejected = reject_resp.json()
+    assert rejected["id"] == override_id
+    assert rejected["status"] == "rejected"
+
+
+def test_update_admin_role_missing_user_returns_404(test_setup):
+    """admin_user_not_found must map to HTTP 404 via canonical _errors.py."""
+    client = test_setup["client"]
+    token_head_app = test_setup["token_head_app"]
+    missing_id = uuid.uuid4()
+
+    resp = client.post(
+        f"/admin/users/{missing_id}/role",
+        headers={"Authorization": f"Bearer {token_head_app}"},
+        json={"role": "proctor", "reason": "test missing user"},
+    )
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["detail"]["code"] == "admin_user_not_found"

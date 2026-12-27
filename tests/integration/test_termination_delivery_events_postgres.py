@@ -14,7 +14,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, text
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 # pyrefly: ignore [missing-import]
 from tests.integration.conftest import _is_postgres, _reset_database
@@ -109,6 +109,7 @@ def test_termination_delivery_events_migration_and_trigger_on_postgres() -> None
             db.add(ev)
             db.commit()
             ev_id = ev.id
+            tr_id = tr.id
 
         with engine.begin() as conn:
             with pytest.raises(ProgrammingError, match="termination delivery events are immutable"):
@@ -122,6 +123,26 @@ def test_termination_delivery_events_migration_and_trigger_on_postgres() -> None
                     conn.execute(
                         text("DELETE FROM termination_delivery_events WHERE id = :id"),
                         {"id": ev_id},
+                    )
+            with pytest.raises(IntegrityError, match="ck_termination_delivery_event_channel"):
+                with conn.begin_nested():
+                    conn.execute(
+                        text(
+                            "INSERT INTO termination_delivery_events "
+                            "(id, termination_record_id, channel, status, occurred_at) "
+                            "VALUES (:id, :tr_id, 'bogus', 'sent', :now)"
+                        ),
+                        {"id": uuid.uuid4(), "tr_id": tr_id, "now": now},
+                    )
+            with pytest.raises(IntegrityError, match="ck_termination_delivery_event_answered_nonnegative"):
+                with conn.begin_nested():
+                    conn.execute(
+                        text(
+                            "INSERT INTO termination_delivery_events "
+                            "(id, termination_record_id, channel, status, answered_questions, occurred_at) "
+                            "VALUES (:id, :tr_id, 'client', 'acknowledged', -1, :now)"
+                        ),
+                        {"id": uuid.uuid4(), "tr_id": tr_id, "now": now},
                     )
     finally:
         engine.dispose()

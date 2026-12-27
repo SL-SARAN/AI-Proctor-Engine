@@ -332,8 +332,6 @@ class FlagPersistenceWorker:
                 flag = persist_flag_decision(
                     db, decision, exam_session=exam_session
                 )
-                db.commit()
-                db.refresh(flag)
         except FlagPersistenceError as exc:
             db.rollback()
             logger.error("Flag persistence raised FlagPersistenceError: %s", exc)

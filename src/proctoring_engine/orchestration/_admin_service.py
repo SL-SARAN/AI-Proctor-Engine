@@ -20,8 +20,9 @@ Four operations, one module:
   reviewed.  Optionally excludes suppressed flags.
 * :func:`record_proctor_review` — INSERT a ``ProctorReview`` row
   (append-only; the existing ``Flag`` row is never mutated).  If
-  ``decision == UPHELD`` and the session is in ``ACTIVE`` or
-  ``TERMINATED``, transitions the session to ``UNDER_REVIEW``.
+  ``decision == UPHELD`` and the session is in ``TERMINATED`` or
+  ``COMPLETED``, transitions the session to ``UNDER_REVIEW`` (an
+  ``UPHELD`` review on an ``ACTIVE`` session leaves it ``ACTIVE``).
 
 The services are **pure over a :class:`Session`** — they neither
 commit nor close the session (the route handler is the unit of
