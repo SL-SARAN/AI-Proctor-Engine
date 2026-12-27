@@ -76,24 +76,24 @@ design doc, and code anchor is enumerated; the checklist mirrors
 | 1 | Data models | Implemented + reconciled | `docs/01-data-models-design.md` | `src/proctoring_engine/models.py` |
 | 2 | Initial Alembic migration | Implemented | (DB-level trigger) | `migrations/versions/20260717_0001_initial_proctoring_schema.py` |
 | 3 | Audit reconciliation migration | Implemented | (DB-level `flag_immutable` trigger) | `migrations/versions/20260718_0002_audit_reconciliation.py` |
-| 4 | Boundary / integrity unit tests | Implemented (19 cases) | `docs/08-test-strategy-design.md` | `tests/test_models.py` |
-| 5 | PostgreSQL integration tests | Implemented (12 cases) | `docs/08` integration section | `tests/integration/test_postgres_immutability.py` |
+| 4 | Boundary / integrity unit tests | Implemented (see CI) | `docs/08-test-strategy-design.md` | `tests/test_models.py` |
+| 5 | PostgreSQL integration tests | Implemented (see CI) | `docs/08` integration section | `tests/integration/` |
 | 6 | GitHub Actions CI | Implemented | `.github/workflows/ci.yml` | `.github/workflows/ci.yml` |
 | 7 | Docker + docker-compose | Implemented | `Dockerfile`, `docker-compose.yml` | (same) |
 | 8 | Kubernetes manifest set | Implemented | `k8s/00-` through `k8s/10-` | (same) |
 | 9 | FastAPI app shell (health only) | Implemented | `docs/07-api-orchestration-design.md` | `src/proctoring_engine/api.py` |
 | 10 | `AdminUser` table | **Implemented (2026-07-19, part of initial schema)** | `docs/01` open decision | `src/proctoring_engine/models.py` (initial migration's `Base.metadata.create_all` emits it; redundant `20260719_0003_admin_user.py` was removed) |
-| 11a | LTI 1.3 foundation (config, claims, roles, state store, session token, OIDC discovery, JWKS fetcher) | **Implemented (turn N, 70 unit tests)** | `docs/02-ingestion-layer-design.md` §1, §6 | `src/proctoring_engine/lti/` |
-| 11b | LTI 1.3 launch routes + `process_launch` service + OIDC test double + PostgreSQL integration tests | **Implemented (turn N+1, 134 unit + 9 integration tests)** | `docs/02-ingestion-layer-design.md` §1, §6 | `src/proctoring_engine/lti/routes.py`, `src/proctoring_engine/lti/service.py`, `tests/integration/test_lti_launch.py` |
-| 12 | Authenticated WebSocket protocol & Cloudflare DO Edge Gateway | **Implemented (98 Pytest + 18 Vitest tests)** | `docs/02-ingestion-layer-design.md` §2–§4 | `src/proctoring_engine/websocket/`, `gateway/` |
-| 13 | Preprocessing layer | **Implemented (128 unit tests)** | `docs/03-preprocessing-layer-design.md` | `src/proctoring_engine/preprocessing/` |
-| 14 | Inference modules (6 modalities) | **Implemented (99 unit tests)** | `docs/04-inference-modules-design.md` | `src/proctoring_engine/inference/` |
-| 15 | Fusion & flagging engine | **Implemented (87 unit tests)** | `docs/05-fusion-flagging-engine-design.md` | `src/proctoring_engine/fusion/` |
-| 16 | Evidence store | **Implemented (turn N+6, 58 unit tests)** | `docs/06-evidence-audit-store-design.md` | `src/proctoring_engine/evidence/` |
-| 17 | API & orchestration | **Implemented (turn N+7, 73 unit tests)** | `docs/07-api-orchestration-design.md` | `src/proctoring_engine/orchestration/` |
-| 18 | Browser client skeleton (WS client, browser events, rolling buffer, kill-switch UI) | **Implemented (turn N+8, 63 Vitest tests)** | `docs/02-ingestion-layer-design.md` | `client/` |
-| 19 | Client-side inference (FaceDetector, FaceLandmarker + capture loop) | **Implemented (turn N+9, 117 Vitest tests)** | `docs/04-inference-modules-design.md` | `client/src/media-capture.ts`, `client/src/face-inference.ts`, `client/src/capture-loop.ts` |
-| 20 | Redis-backed `LaunchStateStore` (cross-replica state sharing) | **Implemented (turn N+10, 14 new tests)** | `docs/DEPLOYMENT.md` §6.2 | `src/proctoring_engine/lti/state.py` (`LaunchStateStore` Protocol, `InMemoryLaunchStateStore`, `RedisLaunchStateStore`) |
+| 11a | LTI 1.3 foundation (config, claims, roles, state store, session token, OIDC discovery, JWKS fetcher) | **Implemented (see CI)** | `docs/02-ingestion-layer-design.md` §1, §6 | `src/proctoring_engine/lti/` |
+| 11b | LTI 1.3 launch routes + `process_launch` service + OIDC test double + PostgreSQL integration tests | **Implemented (see CI)** | `docs/02-ingestion-layer-design.md` §1, §6 | `src/proctoring_engine/lti/routes.py`, `src/proctoring_engine/lti/service.py`, `tests/integration/test_lti_launch.py` |
+| 12 | Authenticated WebSocket protocol & Cloudflare DO Edge Gateway | **Implemented (see CI)** | `docs/02-ingestion-layer-design.md` §2–§4 | `src/proctoring_engine/websocket/`, `gateway/` |
+| 13 | Preprocessing layer | **Implemented (see CI)** | `docs/03-preprocessing-layer-design.md` | `src/proctoring_engine/preprocessing/` |
+| 14 | Inference modules (6 modalities) | **Implemented (see CI)** | `docs/04-inference-modules-design.md` | `src/proctoring_engine/inference/` |
+| 15 | Fusion & flagging engine | **Implemented (see CI)** | `docs/05-fusion-flagging-engine-design.md` | `src/proctoring_engine/fusion/` |
+| 16 | Evidence store | **Implemented (see CI)** | `docs/06-evidence-audit-store-design.md` | `src/proctoring_engine/evidence/` |
+| 17 | API & orchestration | **Implemented (see CI)** | `docs/07-api-orchestration-design.md` | `src/proctoring_engine/orchestration/` |
+| 18 | Browser client skeleton (WS client, browser events, rolling buffer, kill-switch UI) | **Implemented (see CI)** | `docs/02-ingestion-layer-design.md` | `client/` |
+| 19 | Client-side inference (FaceDetector, FaceLandmarker + capture loop) | **Implemented (see CI)** | `docs/04-inference-modules-design.md` | `client/src/media-capture.ts`, `client/src/face-inference.ts`, `client/src/capture-loop.ts` |
+| 20 | Redis-backed `LaunchStateStore` (cross-replica state sharing) | **Implemented (see CI)** | `docs/DEPLOYMENT.md` §6.2 | `src/proctoring_engine/lti/state.py` (`LaunchStateStore` Protocol, `InMemoryLaunchStateStore`, `RedisLaunchStateStore`) |
 | 21 | Live cluster provisioning + e2e smoke | Pending | `docs/DEPLOYMENT.md` | — |
 
 ## 3. Data flow per session (end-to-end contract)

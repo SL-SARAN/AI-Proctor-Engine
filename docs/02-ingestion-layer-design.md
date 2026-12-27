@@ -59,9 +59,11 @@ The ingestion architecture uses a dedicated **Cloudflare Workers + Durable Objec
    - **DO Requests:** $0.15 / 1M requests (incoming WebSocket messages metered at 20:1 ratio for DOs).
    - **DO Compute Duration:** $12.50 / 1M GB-seconds (minimum 128 MB allocation). Because the outbound origin WebSocket connection keeps the DO resident in memory throughout the exam, compute is metered on wall-clock session duration (`128 MB = 0.125 GB`; `0.125 GB × 7200 s = 900 GB-s`, `900 GB-s × $12.50 / 1M = $0.01125` ≈ `$0.011` per 2-hour student exam).
 
-**Heartbeat:** a server-initiated WebSocket ping every 15s (`heartbeat_interval_seconds`). If no pong is received within the grace window (`heartbeat_timeout_seconds`, default 30s), the server closes the WebSocket with `WS_CLOSE_HEARTBEAT_TIMEOUT` (`4007`). (A `connection_lost` flag is not emitted.)
+**Heartbeat:** a server-initiated application-level ping (`{"type":"ping"}`) every 15s (`heartbeat_interval_seconds`). If no pong is received within the grace window (`heartbeat_timeout_seconds`, default 30s), the server closes the WebSocket with `WS_CLOSE_HEARTBEAT_TIMEOUT` (`4007`). (A `connection_lost` flag is not emitted.)
 
-**Reconnect:** the client may reconnect with the same valid session token when the `ExamSession` row is in a connectable status (`PENDING`, `ACTIVE`, or `REINSTATED`); `REINSTATED` sessions connect and stay `REINSTATED` while awaiting human review. Terminal statuses (`COMPLETED`, `TERMINATED`, `UNDER_REVIEW`) are rejected with close code `4003`.
+**Reconnect:** the client may reconnect with the same valid session token when the `ExamSession` row is in a connectable status (`PENDING`, `ACTIVE`, or `REINSTATED`); `REINSTATED` sessions connect and stay `REINSTATED` while awaiting human review (and may be terminated again via `REINSTATED → TERMINATED` with a new append-only `TerminationRecord`). Terminal statuses (`COMPLETED`, `TERMINATED`, `UNDER_REVIEW`) are rejected with close code `4003`. `ACTIVE → UNDER_REVIEW` is disallowed so upholding a non-terminating flag mid-exam leaves the session `ACTIVE` (no lockout and zero-tolerance enforcement remains active).
+
+**Kill-switch close & delivery ledger:** once a `kill_switch` message is sent, subsequent telemetry frames on that socket are ignored (neither buffered nor acked). After `kill_switch_ack` is received (and acked back) — or after `kill_switch_close_grace_seconds` (default 5s) expires without an ack — the server closes the socket with code `4003` (`"Session terminated."`). Delivery transitions (`sent`, `acknowledged`) are recorded as append-only rows in `termination_delivery_events` so `termination_records` remains strictly immutable.
 
 ---
 
