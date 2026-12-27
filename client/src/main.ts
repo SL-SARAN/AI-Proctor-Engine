@@ -23,6 +23,10 @@ function showError(msg: string): void {
     el.textContent = msg;
     el.style.display = 'block';
   }
+  const mainContent = document.getElementById('main-content');
+  if (mainContent) {
+    mainContent.textContent = 'Proctoring session is not active.';
+  }
 }
 
 function updateStatusUI(status: WSStatus): void {

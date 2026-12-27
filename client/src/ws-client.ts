@@ -42,21 +42,41 @@ export class WsClient {
 
   constructor(options: WsClientOptions) {
     this.options = {
-      onStatusChange: () => {},
-      onKillSwitch: () => {},
-      onDisconnect: () => {},
-      reconnectBaseMs: 1000,
-      reconnectMaxMs: 30000,
-      pingIntervalMs: 15000,
+      url: options.url,
+      sessionToken: options.sessionToken,
+      onStatusChange: options.onStatusChange ?? (() => {}),
+      onKillSwitch: options.onKillSwitch ?? (() => {}),
+      onDisconnect: options.onDisconnect ?? (() => {}),
+      reconnectBaseMs: options.reconnectBaseMs ?? 1000,
+      reconnectMaxMs: options.reconnectMaxMs ?? 30000,
+      pingIntervalMs: options.pingIntervalMs ?? 15000,
       // Flagged for calibration: generous enough for a slow network plus
       // cold Durable Object start + origin handshake DB/identity checks.
-      sessionReadyTimeoutMs: 15000,
-      ...options,
+      sessionReadyTimeoutMs: options.sessionReadyTimeoutMs ?? 15000,
     };
   }
 
   public connect() {
     if (this.isTerminal) return;
+
+    this.clearSessionReadyTimer();
+    this.stopHeartbeat();
+    this.clearReconnect();
+
+    if (this.ws) {
+      const prevWs = this.ws;
+      this.ws = null;
+      prevWs.onopen = null;
+      prevWs.onmessage = null;
+      prevWs.onclose = null;
+      prevWs.onerror = null;
+      try {
+        prevWs.close(1000, 'Reconnecting');
+      } catch {
+        // Ignore errors from closing an already-closed socket
+      }
+    }
+
     this.setStatus('connecting');
 
     // Token goes into the subprotocol header. The server explicitly rejects
@@ -85,6 +105,10 @@ export class WsClient {
     this.stopHeartbeat();
     this.clearReconnect();
     if (this.ws) {
+      this.ws.onopen = null;
+      this.ws.onmessage = null;
+      this.ws.onclose = null;
+      this.ws.onerror = null;
       // 1000 = Normal closure
       this.ws.close(1000, 'Client intentionally disconnecting');
       this.ws = null;
@@ -104,6 +128,7 @@ export class WsClient {
   }
 
   private handleOpen() {
+    if (this.isTerminal) return;
     // Do NOT mark 'connected' yet: the server completes the 101 handshake
     // before checking auth, consent, and session status so that rejections
     // can travel as 4xxx RFC 6455 close frames. We wait for 'session_ready'
@@ -125,14 +150,22 @@ export class WsClient {
   }
 
   private handleMessage(event: MessageEvent) {
-    const rawData = event.data;
+    if (this.isTerminal) return;
 
-    if (rawData === '{"type":"ping"}') {
-      // Server ping, we must reply pong so the server heartbeat doesn't timeout
-      if (this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: 'pong' }));
+    const rawData = event.data;
+    if (typeof rawData !== 'string') return;
+
+    try {
+      const parsed = JSON.parse(rawData) as { type?: unknown };
+      if (parsed && typeof parsed === 'object' && parsed.type === 'ping') {
+        // Server ping, we must reply pong so the server heartbeat doesn't timeout
+        if (this.ws?.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ type: 'pong' }));
+        }
+        return;
       }
-      return;
+    } catch {
+      return; // Ignore malformed JSON messages
     }
 
     const msg = parseServerMessage(rawData);
@@ -149,6 +182,9 @@ export class WsClient {
     if (msg.type === 'kill_switch') {
       // We got the kill switch. This is structurally terminal.
       this.isTerminal = true; // Stop trying to reconnect if the connection subsequently drops
+      this.clearSessionReadyTimer();
+      this.stopHeartbeat();
+      this.clearReconnect();
       this.options.onKillSwitch(msg.payload);
     }
   }
@@ -181,6 +217,9 @@ export class WsClient {
 
   private handleTerminalDisconnect(reason: string) {
     this.isTerminal = true;
+    this.clearSessionReadyTimer();
+    this.stopHeartbeat();
+    this.clearReconnect();
     this.setStatus('disconnected_terminal');
     this.options.onDisconnect(reason);
   }

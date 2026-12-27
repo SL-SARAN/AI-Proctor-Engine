@@ -28,13 +28,10 @@ export interface Envelope<TType extends ClientMessageType, TPayload> {
 // ----------------------------------------------------------------------------
 
 export interface TelemetryLightPayload {
-  modality: 'face_presence' | 'head_pose_gaze';
-  face_count?: number;
+  modality: 'face_presence';
+  face_count: number;
   confidence: number;
   bbox?: [number, number, number, number]; // [x, y, w, h] normalized 0-1
-
-  // Specific to head_pose_gaze
-  off_screen?: boolean;
 }
 
 export type TelemetryLightEnvelope = Envelope<'telemetry_light', TelemetryLightPayload>;
@@ -92,6 +89,7 @@ export type TelemetryBrowserEventEnvelope = Envelope<'browser_event', TelemetryB
 
 export interface KillSwitchAcknowledgePayload {
   flag_id: string;
+  answered_questions?: number;
 }
 
 export type KillSwitchAcknowledgeEnvelope = Envelope<'kill_switch_ack', KillSwitchAcknowledgePayload>;
@@ -160,8 +158,7 @@ export interface KillSwitchPayload {
 }
 
 export interface PolicyUpdatePayload {
-  policy_config_id: string;
-  config_dump: Record<string, unknown>;
+  updates: Record<string, unknown>;
 }
 
 export type SessionReadyServerEnvelope = ServerEnvelope<'session_ready', SessionReadyPayload>;

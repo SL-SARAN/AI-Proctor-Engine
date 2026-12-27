@@ -1,12 +1,46 @@
 import type { Env } from "./types.js";
 
+const textEncoder = new TextEncoder();
+
+/**
+ * Return a WebSocket close code permitted in outbound `.close()` frames.
+ * Explicitly excludes reserved pseudo-codes (1005, 1006, 1015).
+ */
+export function sanitizeCloseCode(code?: number): number {
+  if (code === 1000 || (typeof code === "number" && code >= 3000 && code <= 4999)) {
+    return code;
+  }
+  return 1000;
+}
+
+/**
+ * Truncate a WebSocket close reason to at most 123 UTF-8 bytes (RFC 6455 §5.5)
+ * without splitting multi-byte UTF-8 characters.
+ */
+export function sanitizeCloseReason(reason?: string): string {
+  if (!reason) return "";
+  if (textEncoder.encode(reason).byteLength <= 123) {
+    return reason;
+  }
+  let bytes = 0;
+  let end = 0;
+  for (const char of reason) {
+    const charBytes = textEncoder.encode(char).byteLength;
+    if (bytes + charBytes > 123) break;
+    bytes += charBytes;
+    end += char.length;
+  }
+  return reason.slice(0, end);
+}
+
 /**
  * SessionGatewayDO is a session-scoped Durable Object proxy.
  *
  * Responsibilities:
  * - Deterministic edge session-affinity: Exactly one DO instance per session_id.
  * - Pure byte-forwarding proxy: Transparent bidirectional streaming (text & binary).
- * - Zero-trust auth passthrough: Passes Sec-WebSocket-Protocol (proctoring-v1.{token}) unchanged to FastAPI.
+ * - Zero-trust auth passthrough: Passes Sec-WebSocket-Protocol (bare proctoring-v1 marker
+ *   alongside proctoring-v1.{token}) unchanged to FastAPI.
  * - 1:1 Connection Lifecycle: When client disconnects, origin socket is closed cleanly.
  *   When client reconnects, a fresh outbound origin connection is established.
  */
@@ -98,7 +132,10 @@ export class SessionGatewayDO {
     // 1:1 Connection Lifecycle: Clean close propagation
     serverSocket.addEventListener("close", (event: CloseEvent) => {
       try {
-        originWs.close(event.code || 1000, event.reason || "Client disconnected");
+        originWs.close(
+          sanitizeCloseCode(event.code),
+          sanitizeCloseReason(event.reason || "Client disconnected")
+        );
       } catch (err) {
         // Already closed or terminating
       }
@@ -106,7 +143,10 @@ export class SessionGatewayDO {
 
     originWs.addEventListener("close", (event: CloseEvent) => {
       try {
-        serverSocket.close(event.code || 1000, event.reason || "Origin disconnected");
+        serverSocket.close(
+          sanitizeCloseCode(event.code),
+          sanitizeCloseReason(event.reason || "Origin disconnected")
+        );
       } catch (err) {
         // Already closed or terminating
       }
@@ -129,8 +169,6 @@ export class SessionGatewayDO {
     const originSubprotocol = originResponse.headers.get("Sec-WebSocket-Protocol");
     if (originSubprotocol) {
       responseHeaders["Sec-WebSocket-Protocol"] = originSubprotocol;
-    } else if (subprotocolHeader) {
-      responseHeaders["Sec-WebSocket-Protocol"] = subprotocolHeader.split(",")[0].trim();
     }
 
     return new Response(null, {

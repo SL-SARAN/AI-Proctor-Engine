@@ -84,11 +84,12 @@ describe('main.ts boot consent & readiness gate', () => {
       value: { getUserMedia: getUserMediaSpy },
     });
 
-    document.body.innerHTML = '<div id="error-display"></div><div id="status-dot"></div><div id="status-text"></div>';
+    document.body.innerHTML = '<div id="main-content">Proctoring session is active.</div><div id="error-display" style="display:none"></div><div id="status-dot"></div><div id="status-text"></div>';
     window.location.hash = '#session_token=test-jwt&session_id=11111111-1111-1111-1111-111111111111';
   });
 
   afterEach(() => {
+    window.location.hash = '';
     (globalThis as Record<string, unknown>).WebSocket = originalWebSocket;
     Object.defineProperty(navigator, 'mediaDevices', {
       configurable: true,
@@ -163,7 +164,57 @@ describe('main.ts boot consent & readiness gate', () => {
       expect(getUserMediaSpy).not.toHaveBeenCalled();
       expect(lastWs!.readyState).toBe(MockWebSocket.CLOSED);
       expect(document.getElementById('status-text')?.textContent).toBe('Disconnected');
-      expect(document.getElementById('error-display')?.textContent).toContain('Session unavailable');
+      const errorEl = document.getElementById('error-display');
+      expect(errorEl?.style.display).toBe('block');
+      expect(errorEl?.textContent).toContain('Session unavailable');
+      expect(document.getElementById('main-content')?.textContent).toBe('Proctoring session is not active.');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does NOT double-start CaptureLoop or getUserMedia across reconnect (session_ready -> 1006 -> session_ready)', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const startSpy = vi.spyOn(CaptureLoop.prototype, 'start');
+
+      boot();
+      const ws1 = lastWs!;
+      ws1.simulateOpen();
+      ws1.simulateMessage(JSON.stringify({
+        type: 'session_ready',
+        payload: {
+          session_id: '11111111-1111-1111-1111-111111111111',
+          status: 'active',
+        },
+      }));
+
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(getUserMediaSpy).toHaveBeenCalledTimes(1);
+
+      // Unexpected transport drop triggers reconnect
+      ws1.simulateClose(1006, 'Abnormal closure');
+      expect(document.getElementById('status-text')?.textContent).toBe('Reconnecting…');
+
+      // Advance past default reconnectBaseMs (1000ms) + max +10% jitter
+      vi.advanceTimersByTime(1200);
+      const ws2 = lastWs!;
+      expect(ws2).not.toBe(ws1);
+
+      ws2.simulateOpen();
+      ws2.simulateMessage(JSON.stringify({
+        type: 'session_ready',
+        payload: {
+          session_id: '11111111-1111-1111-1111-111111111111',
+          status: 'active',
+        },
+      }));
+      await Promise.resolve();
+
+      expect(document.getElementById('status-text')?.textContent).toBe('Connected');
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(getUserMediaSpy).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }

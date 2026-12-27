@@ -177,11 +177,11 @@ describe('handleKillSwitch', () => {
 
     it('handles different flag_ids independently', () => {
       const payload1: KillSwitchPayload = {
-        reason: 'second_person_detected',
+        reason: 'second_person',
         flag_id: 'flag-A',
       };
       const payload2: KillSwitchPayload = {
-        reason: 'gaze_frequency_exceeded',
+        reason: 'gaze_away_frequency',
         flag_id: 'flag-B',
       };
 

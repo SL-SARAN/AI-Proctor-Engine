@@ -32,6 +32,16 @@ describe('buildEnvelope', () => {
     expect(env.payload.flag_id).toBe('flag-abc');
   });
 
+  it('builds a kill_switch_ack envelope with optional answered_questions', () => {
+    const env = buildEnvelope('kill_switch_ack', 'session-1', {
+      flag_id: 'flag-abc',
+      answered_questions: 7,
+    });
+    expect(env.type).toBe('kill_switch_ack');
+    expect(env.payload.flag_id).toBe('flag-abc');
+    expect(env.payload.answered_questions).toBe(7);
+  });
+
   it('builds an audio_chunk envelope with required fields', () => {
     const env = buildEnvelope('audio_chunk', 'session-1', {
       audio: 'base64data',
@@ -57,34 +67,42 @@ describe('parseServerMessage', () => {
   it('parses a valid ack message', () => {
     const raw = JSON.stringify({
       type: 'ack',
-      payload: { sequence_number: 1, accepted_events: 1 },
+      payload: { seq: 1, received_at: '2026-07-31T12:00:00.000Z' },
     });
     const msg = parseServerMessage(raw);
     expect(msg).not.toBeNull();
     expect(msg!.type).toBe('ack');
+    if (msg!.type === 'ack') {
+      expect(msg!.payload.seq).toBe(1);
+      expect(msg!.payload.received_at).toBe('2026-07-31T12:00:00.000Z');
+    }
   });
 
   it('parses a valid kill_switch message', () => {
     const raw = JSON.stringify({
       type: 'kill_switch',
-      payload: { reason: 'second_person_detected', flag_id: 'flag-123' },
+      payload: { reason: 'second_person', flag_id: 'flag-123' },
     });
     const msg = parseServerMessage(raw);
     expect(msg).not.toBeNull();
     expect(msg!.type).toBe('kill_switch');
     if (msg!.type === 'kill_switch') {
       expect(msg!.payload.flag_id).toBe('flag-123');
+      expect(msg!.payload.reason).toBe('second_person');
     }
   });
 
   it('parses a valid policy_update message', () => {
     const raw = JSON.stringify({
       type: 'policy_update',
-      payload: { policy_config_id: 'p-1', config_dump: {} },
+      payload: { updates: { heavy_frame_interval_ms: 3000 } },
     });
     const msg = parseServerMessage(raw);
     expect(msg).not.toBeNull();
     expect(msg!.type).toBe('policy_update');
+    if (msg!.type === 'policy_update') {
+      expect(msg!.payload.updates).toEqual({ heavy_frame_interval_ms: 3000 });
+    }
   });
 
   it('parses a valid session_ready message', () => {

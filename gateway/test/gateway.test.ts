@@ -118,17 +118,20 @@ class MockWorkersResponse extends OriginalResponse {
 };
 
 describe("extractSessionId", () => {
-  it("extracts session_id from Sec-WebSocket-Protocol JWT payload in production", () => {
+  function makeJwt(claims: Record<string, unknown>): string {
     const header = btoa(JSON.stringify({ alg: "HS256", typ: "JWT" }))
       .replace(/=/g, "")
       .replace(/\+/g, "-")
       .replace(/\//g, "_");
-    const payload = btoa(JSON.stringify({ session_id: "sess-uuid-999", role: "learner" }))
+    const payload = btoa(JSON.stringify(claims))
       .replace(/=/g, "")
       .replace(/\+/g, "-")
       .replace(/\//g, "_");
-    const fakeSignature = "sig123";
-    const token = `${header}.${payload}.${fakeSignature}`;
+    return `${header}.${payload}.sig123`;
+  }
+
+  it("extracts session_id from Sec-WebSocket-Protocol JWT payload in production", () => {
+    const token = makeJwt({ session_id: "sess-uuid-999", role: "learner" });
 
     const req = new Request("https://gateway.example.com/ws", {
       headers: {
@@ -137,6 +140,57 @@ describe("extractSessionId", () => {
     });
 
     expect(extractSessionId(req)).toBe("sess-uuid-999");
+  });
+
+  it("extracts sid claim (emitted by session_token.py) from JWT payload", () => {
+    const token = makeJwt({ sid: "sess-sid-1234", role: "learner" });
+
+    const req = new Request("https://gateway.example.com/ws", {
+      headers: {
+        "Sec-WebSocket-Protocol": `proctoring-v1.${token}`,
+      },
+    });
+
+    expect(extractSessionId(req)).toBe("sess-sid-1234");
+  });
+
+  it("extracts session id from comma-separated bare marker and token subprotocol", () => {
+    const token = makeJwt({ sid: "sess-marker-1", role: "learner" });
+    const req = new Request("https://gateway.example.com/ws", {
+      headers: {
+        "Sec-WebSocket-Protocol": `proctoring-v1, proctoring-v1.${token}`,
+      },
+    });
+
+    expect(extractSessionId(req)).toBe("sess-marker-1");
+  });
+
+  it("decodes base64url JWT payloads requiring '=' padding", () => {
+    // Verify at least one of these hits mod 4 === 2 or mod 4 === 3 unpadded
+    const claims = { sid: "pad-a", role: "learner" };
+    const token = makeJwt(claims);
+    const unpaddedPayloadLen = token.split(".")[1].length;
+    expect([2, 3]).toContain(unpaddedPayloadLen % 4);
+
+    const req = new Request("https://gateway.example.com/ws", {
+      headers: {
+        "Sec-WebSocket-Protocol": `proctoring-v1, proctoring-v1.${token}`,
+      },
+    });
+
+    expect(extractSessionId(req)).toBe("pad-a");
+  });
+
+  it("returns null when multiple proctoring-v1.<jwt> subprotocols are offered", () => {
+    const token1 = makeJwt({ sid: "sess-1", role: "learner" });
+    const token2 = makeJwt({ sid: "sess-2", role: "learner" });
+    const req = new Request("https://gateway.example.com/ws", {
+      headers: {
+        "Sec-WebSocket-Protocol": `proctoring-v1, proctoring-v1.${token1}, proctoring-v1.${token2}`,
+      },
+    });
+
+    expect(extractSessionId(req)).toBeNull();
   });
 
   it("rejects query parameter in production mode", () => {
@@ -255,7 +309,7 @@ describe("SessionGatewayDO Rejection and Forwarding Lifecycle", () => {
     const res = await gateway.fetch(req);
     expect(res.webSocket).toBeDefined();
 
-    const clientSocket = (gateway as any).lastClientSocket || (res.webSocket as any);
+    const clientSocket = res.webSocket as any;
 
     // Simulate origin FastAPI backend closing the WebSocket with 4009 (Consent Required)
     originWsMock.simulateClose(4009, "Consent has not been recorded for this session.");
@@ -266,11 +320,42 @@ describe("SessionGatewayDO Rejection and Forwarding Lifecycle", () => {
   });
 
   it("propagates origin close code 4001 (auth failed) and 4005 (not learner)", async () => {
+    for (const { code, reason } of [
+      { code: 4001, reason: "Token signature invalid." },
+      { code: 4005, reason: "Only learner-role tokens may open a telemetry connection." },
+    ]) {
+      const gateway = new SessionGatewayDO(mockState, env);
+      const req = new Request("https://gateway.example.com/ws", {
+        headers: {
+          Upgrade: "websocket",
+          "Sec-WebSocket-Protocol": "proctoring-v1, proctoring-v1.token",
+        },
+      });
+
+      const originWsMock = new MockWebSocket();
+      const originResponse = {
+        status: 101,
+        webSocket: originWsMock,
+        headers: new Headers(),
+      };
+
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(originResponse));
+
+      const res = await gateway.fetch(req);
+      const clientSocket = res.webSocket as any;
+
+      originWsMock.simulateClose(code, reason);
+      expect(clientSocket.closedCode).toBe(code);
+      expect(clientSocket.closedReason).toBe(reason);
+    }
+  });
+
+  it("does NOT echo client JWT subprotocol when origin omits Sec-WebSocket-Protocol", async () => {
     const gateway = new SessionGatewayDO(mockState, env);
     const req = new Request("https://gateway.example.com/ws", {
       headers: {
         Upgrade: "websocket",
-        "Sec-WebSocket-Protocol": "proctoring-v1.token",
+        "Sec-WebSocket-Protocol": "proctoring-v1.secret-jwt-token",
       },
     });
 
@@ -284,12 +369,67 @@ describe("SessionGatewayDO Rejection and Forwarding Lifecycle", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(originResponse));
 
     const res = await gateway.fetch(req);
-    const clientSocket = (res.webSocket as any);
+    expect(res.headers.get("Sec-WebSocket-Protocol")).toBeNull();
+  });
 
-    // Simulate origin closing with 4001
-    originWsMock.simulateClose(4001, "Token signature invalid.");
-    expect(clientSocket.closedCode).toBe(4001);
-    expect(clientSocket.closedReason).toBe("Token signature invalid.");
+  it.each([1005, 1006, 1015])(
+    "sanitizes reserved close code %i to 1000 without throwing or leaking peer socket",
+    async (reservedCode) => {
+      const gateway = new SessionGatewayDO(mockState, env);
+      const req = new Request("https://gateway.example.com/ws", {
+        headers: {
+          Upgrade: "websocket",
+          "Sec-WebSocket-Protocol": "proctoring-v1, proctoring-v1.token",
+        },
+      });
+
+      const originWsMock = new MockWebSocket();
+      const originResponse = {
+        status: 101,
+        webSocket: originWsMock,
+        headers: new Headers({ "Sec-WebSocket-Protocol": "proctoring-v1" }),
+      };
+
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(originResponse));
+
+      const res = await gateway.fetch(req);
+      const clientSocket = res.webSocket as any;
+
+      expect(() => originWsMock.simulateClose(reservedCode, "Abnormal")).not.toThrow();
+      expect(clientSocket.closedCode).toBe(1000);
+      expect(clientSocket.closedReason).toBe("Abnormal");
+    }
+  );
+
+  it("truncates close reasons to at most 123 UTF-8 bytes", async () => {
+    const gateway = new SessionGatewayDO(mockState, env);
+    const req = new Request("https://gateway.example.com/ws", {
+      headers: {
+        Upgrade: "websocket",
+        "Sec-WebSocket-Protocol": "proctoring-v1, proctoring-v1.token",
+      },
+    });
+
+    const originWsMock = new MockWebSocket();
+    const originResponse = {
+      status: 101,
+      webSocket: originWsMock,
+      headers: new Headers({ "Sec-WebSocket-Protocol": "proctoring-v1" }),
+    };
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(originResponse));
+
+    const res = await gateway.fetch(req);
+    const clientSocket = res.webSocket as any;
+
+    // 40 4-byte emoji characters = 160 UTF-8 bytes -> must truncate cleanly to <= 123 bytes
+    const longReason = "🚫".repeat(40);
+    originWsMock.simulateClose(1000, longReason);
+
+    const reasonBytes = new TextEncoder().encode(clientSocket.closedReason).byteLength;
+    expect(clientSocket.closedCode).toBe(1000);
+    expect(reasonBytes).toBeLessThanOrEqual(123);
+    expect(reasonBytes).toBe(120); // 30 full 4-byte emojis, no split surrogate
   });
 
   it("forwards bidirectional messages between client and origin", async () => {

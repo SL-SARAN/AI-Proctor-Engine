@@ -169,21 +169,24 @@ describe('WsClient', () => {
 
   it('transitions to "reconnecting" on non-terminal close', () => {
     vi.useFakeTimers();
-    const statuses: WSStatus[] = [];
-    const client = makeClient({ onStatusChange: (s: WSStatus) => statuses.push(s) });
-    client.connect();
-    simulateReady(lastCreatedWs!);
-    lastCreatedWs!.simulateClose(1006, 'Abnormal');
-    expect(statuses).toContain('reconnecting');
-    client.disconnect(); // Prevent timer leaks
-    vi.useRealTimers();
+    try {
+      const statuses: WSStatus[] = [];
+      const client = makeClient({ onStatusChange: (s: WSStatus) => statuses.push(s) });
+      client.connect();
+      simulateReady(lastCreatedWs!);
+      lastCreatedWs!.simulateClose(1006, 'Abnormal');
+      expect(statuses).toContain('reconnecting');
+      client.disconnect(); // Prevent timer leaks
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it('responds to server pings with pong', () => {
+  it('responds to server pings with pong even with whitespace formatting', () => {
     const client = makeClient();
     client.connect();
     simulateReady(lastCreatedWs!);
-    lastCreatedWs!.simulateMessage('{"type":"ping"}');
+    lastCreatedWs!.simulateMessage('{ "type": "ping" }');
     const sent = lastCreatedWs!.sentMessages;
     expect(sent[sent.length - 1]).toBe('{"type":"pong"}');
   });
@@ -195,25 +198,42 @@ describe('WsClient', () => {
     simulateReady(lastCreatedWs!);
     lastCreatedWs!.simulateMessage(JSON.stringify({
       type: 'kill_switch',
-      payload: { reason: 'second_person_detected', flag_id: 'flag-1' },
+      payload: { reason: 'second_person', flag_id: 'flag-1' },
     }));
     expect(killSwitchHandler).toHaveBeenCalledWith({
-      reason: 'second_person_detected',
+      reason: 'second_person',
       flag_id: 'flag-1',
     });
   });
 
-  it('marks connection as terminal after kill_switch', () => {
-    const client = makeClient();
-    client.connect();
-    simulateReady(lastCreatedWs!);
-    lastCreatedWs!.simulateMessage(JSON.stringify({
-      type: 'kill_switch',
-      payload: { reason: 'gaze_frequency_exceeded', flag_id: 'flag-2' },
-    }));
-    // After a kill_switch, a subsequent close should not trigger reconnect
-    lastCreatedWs!.simulateClose(1000, 'Normal');
-    expect(client.getStatus()).toBe('disconnected_terminal');
+  it('marks connection as terminal and clears timers after kill_switch', () => {
+    vi.useFakeTimers();
+    try {
+      const client = makeClient({ pingIntervalMs: 1000, sessionReadyTimeoutMs: 5000 });
+      client.connect();
+      const ws = lastCreatedWs!;
+      const closeSpy = vi.spyOn(ws, 'close');
+      ws.simulateOpen();
+      ws.simulateMessage(JSON.stringify({
+        type: 'session_ready',
+        payload: { session_id: 'test-session', status: 'active' },
+      }));
+      ws.simulateMessage(JSON.stringify({
+        type: 'kill_switch',
+        payload: { reason: 'gaze_away_frequency', flag_id: 'flag-2' },
+      }));
+
+      // Advance well past ping and session_ready intervals; no heartbeats or timeout closes should fire.
+      vi.advanceTimersByTime(10000);
+      expect(ws.sentMessages).toHaveLength(0);
+      expect(closeSpy).not.toHaveBeenCalled();
+
+      // After a kill_switch, a subsequent close should not trigger reconnect
+      ws.simulateClose(1000, 'Normal');
+      expect(client.getStatus()).toBe('disconnected_terminal');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('send() drops messages when WS is not open', () => {
@@ -232,14 +252,102 @@ describe('WsClient', () => {
     expect(lastCreatedWs!.sentMessages).toHaveLength(1);
   });
 
-  it('disconnect() stops reconnection and marks terminal', () => {
+  it('disconnect() stops reconnection, clears session_ready timer, and marks terminal', () => {
     vi.useFakeTimers();
-    const client = makeClient();
-    client.connect();
-    simulateReady(lastCreatedWs!);
-    client.disconnect();
-    expect(client.getStatus()).toBe('disconnected_terminal');
-    vi.useRealTimers();
+    try {
+      const onDisconnect = vi.fn();
+      const client = makeClient({ sessionReadyTimeoutMs: 5000, onDisconnect });
+      client.connect();
+      const ws = lastCreatedWs!;
+      const closeSpy = vi.spyOn(ws, 'close');
+      ws.simulateOpen();
+
+      client.disconnect();
+      expect(client.getStatus()).toBe('disconnected_terminal');
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(closeSpy).toHaveBeenCalledWith(1000, 'Client intentionally disconnecting');
+
+      vi.advanceTimersByTime(10000);
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(onDisconnect).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('detaches old handlers, closes previous socket, and clears timers when connect() is called twice', () => {
+    vi.useFakeTimers();
+    try {
+      const statuses: WSStatus[] = [];
+      const onDisconnect = vi.fn();
+      const client = makeClient({
+        sessionReadyTimeoutMs: 5000,
+        pingIntervalMs: 1000,
+        onStatusChange: (s: WSStatus) => statuses.push(s),
+        onDisconnect,
+      });
+
+      client.connect();
+      const firstWs = lastCreatedWs!;
+      const firstCloseSpy = vi.spyOn(firstWs, 'close');
+      firstWs.simulateOpen();
+
+      // Re-entrant connect() while first socket is still open waiting for session_ready
+      client.connect();
+      const secondWs = lastCreatedWs!;
+      expect(secondWs).not.toBe(firstWs);
+      expect(firstCloseSpy).toHaveBeenCalledTimes(1);
+      expect(firstWs.onopen).toBeNull();
+      expect(firstWs.onmessage).toBeNull();
+      expect(firstWs.onclose).toBeNull();
+      expect(firstWs.onerror).toBeNull();
+
+      // Late close on the detached first socket must not trigger reconnect or terminal disconnect
+      firstWs.simulateClose(4001, 'Stale socket');
+      expect(client.getStatus()).toBe('connecting');
+      expect(onDisconnect).not.toHaveBeenCalled();
+
+      secondWs.simulateOpen();
+      secondWs.simulateMessage(JSON.stringify({
+        type: 'session_ready',
+        payload: { session_id: 's-2', status: 'active' },
+      }));
+      expect(client.getStatus()).toBe('connected');
+      expect(statuses).toContain('connected');
+
+      client.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('uses default 15000ms timeout when sessionReadyTimeoutMs is explicitly undefined', () => {
+    vi.useFakeTimers();
+    try {
+      const onDisconnect = vi.fn();
+      const client = makeClient({
+        sessionReadyTimeoutMs: undefined,
+        onDisconnect,
+      });
+
+      client.connect();
+      const ws = lastCreatedWs!;
+      const closeSpy = vi.spyOn(ws, 'close');
+      ws.simulateOpen();
+
+      // Must NOT fire at 0ms or 14999ms
+      vi.advanceTimersByTime(14999);
+      expect(client.getStatus()).toBe('connecting');
+      expect(closeSpy).not.toHaveBeenCalled();
+      expect(onDisconnect).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1);
+      expect(client.getStatus()).toBe('disconnected_terminal');
+      expect(closeSpy).toHaveBeenCalledWith(4000, 'Timed out waiting for session_ready');
+      expect(onDisconnect).toHaveBeenCalledWith(expect.stringContaining('15000ms'));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('ignores unknown server message types', () => {
@@ -297,92 +405,191 @@ describe('WsClient', () => {
       vi.useRealTimers();
     });
 
-    it('closes socket and transitions to terminal state when session_ready times out', () => {
+    it('closes socket with 4000 and transitions to terminal state when session_ready times out', () => {
       vi.useFakeTimers();
-      const statuses: WSStatus[] = [];
-      let disconnectReason = '';
-      const client = makeClient({
-        sessionReadyTimeoutMs: 5000,
-        onStatusChange: (s: WSStatus) => statuses.push(s),
-        onDisconnect: (reason: string) => { disconnectReason = reason; },
-      });
+      try {
+        const statuses: WSStatus[] = [];
+        let disconnectReason = '';
+        const client = makeClient({
+          sessionReadyTimeoutMs: 5000,
+          onStatusChange: (s: WSStatus) => statuses.push(s),
+          onDisconnect: (reason: string) => { disconnectReason = reason; },
+        });
 
-      client.connect();
-      const ws = lastCreatedWs!;
-      const closeSpy = vi.spyOn(ws, 'close');
+        client.connect();
+        const ws = lastCreatedWs!;
+        const closeSpy = vi.spyOn(ws, 'close');
 
-      ws.simulateOpen();
-      expect(client.getStatus()).toBe('connecting');
-      expect(closeSpy).not.toHaveBeenCalled();
+        ws.simulateOpen();
+        expect(client.getStatus()).toBe('connecting');
+        expect(closeSpy).not.toHaveBeenCalled();
 
-      vi.advanceTimersByTime(4999);
-      expect(client.getStatus()).toBe('connecting');
-      expect(closeSpy).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(4999);
+        expect(client.getStatus()).toBe('connecting');
+        expect(closeSpy).not.toHaveBeenCalled();
 
-      vi.advanceTimersByTime(1);
-      expect(closeSpy).toHaveBeenCalledTimes(1);
-      expect(client.getStatus()).toBe('disconnected_terminal');
-      expect(statuses).not.toContain('connected');
-      expect(statuses).not.toContain('reconnecting');
-      expect(disconnectReason).toContain('Session unavailable');
-      expect(disconnectReason).toContain('5000ms');
+        vi.advanceTimersByTime(1);
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+        expect(closeSpy).toHaveBeenCalledWith(4000, 'Timed out waiting for session_ready');
+        expect(client.getStatus()).toBe('disconnected_terminal');
+        expect(statuses).not.toContain('connected');
+        expect(statuses).not.toContain('reconnecting');
+        expect(disconnectReason).toContain('Session unavailable');
+        expect(disconnectReason).toContain('5000ms');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('ignores late session_ready, ping, and kill_switch after timeout', () => {
+      vi.useFakeTimers();
+      try {
+        const onKillSwitch = vi.fn();
+        const statuses: WSStatus[] = [];
+        const client = makeClient({
+          sessionReadyTimeoutMs: 5000,
+          pingIntervalMs: 1000,
+          onStatusChange: (s: WSStatus) => statuses.push(s),
+          onKillSwitch,
+        });
+
+        client.connect();
+        const ws = lastCreatedWs!;
+        ws.simulateOpen();
+        vi.advanceTimersByTime(5000);
+        expect(client.getStatus()).toBe('disconnected_terminal');
+
+        // Late server messages arriving after terminal timeout must be ignored
+        ws.simulateMessage(JSON.stringify({
+          type: 'session_ready',
+          payload: { session_id: 's-1', status: 'active' },
+        }));
+        ws.simulateMessage(JSON.stringify({ type: 'ping' }));
+        ws.simulateMessage(JSON.stringify({
+          type: 'kill_switch',
+          payload: { reason: 'second_person', flag_id: 'flag-late' },
+        }));
+
+        expect(client.getStatus()).toBe('disconnected_terminal');
+        expect(statuses).not.toContain('connected');
+        expect(onKillSwitch).not.toHaveBeenCalled();
+
+        // Advance past pingIntervalMs to ensure heartbeat was never started
+        vi.advanceTimersByTime(5000);
+        expect(ws.sentMessages).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('clears the timeout on 1006 close before session_ready and re-arms on reconnect', () => {
+      vi.useFakeTimers();
+      try {
+        const onDisconnect = vi.fn();
+        const client = makeClient({
+          sessionReadyTimeoutMs: 5000,
+          reconnectBaseMs: 100,
+          reconnectMaxMs: 100,
+          onDisconnect,
+        });
+
+        client.connect();
+        const ws1 = lastCreatedWs!;
+        const ws1CloseSpy = vi.spyOn(ws1, 'close');
+        ws1.simulateOpen();
+
+        // Drop abnormally before session_ready
+        vi.advanceTimersByTime(1000);
+        ws1.simulateClose(1006, 'Abnormal closure');
+        expect(client.getStatus()).toBe('reconnecting');
+
+        // Advance past reconnect backoff (max jitter +10% => <= 110ms)
+        vi.advanceTimersByTime(150);
+        const ws2 = lastCreatedWs!;
+        expect(ws2).not.toBe(ws1);
+        const ws2CloseSpy = vi.spyOn(ws2, 'close');
+        ws2.simulateOpen();
+
+        // Advance past ws1's original timeout window; ws1 must not close and ws2 must still be connecting
+        vi.advanceTimersByTime(4500);
+        expect(ws1CloseSpy).not.toHaveBeenCalled();
+        expect(ws2CloseSpy).not.toHaveBeenCalled();
+        expect(client.getStatus()).toBe('connecting');
+        expect(onDisconnect).not.toHaveBeenCalled();
+
+        // Complete ws2's 5000ms timeout window
+        vi.advanceTimersByTime(500);
+        expect(ws2CloseSpy).toHaveBeenCalledWith(4000, 'Timed out waiting for session_ready');
+        expect(client.getStatus()).toBe('disconnected_terminal');
+        expect(onDisconnect).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('clears the timeout when session_ready arrives before expiry', () => {
       vi.useFakeTimers();
-      const statuses: WSStatus[] = [];
-      const onDisconnect = vi.fn();
-      const client = makeClient({
-        sessionReadyTimeoutMs: 5000,
-        onStatusChange: (s: WSStatus) => statuses.push(s),
-        onDisconnect,
-      });
+      try {
+        const statuses: WSStatus[] = [];
+        const onDisconnect = vi.fn();
+        const client = makeClient({
+          sessionReadyTimeoutMs: 5000,
+          onStatusChange: (s: WSStatus) => statuses.push(s),
+          onDisconnect,
+        });
 
-      client.connect();
-      const ws = lastCreatedWs!;
-      const closeSpy = vi.spyOn(ws, 'close');
+        client.connect();
+        const ws = lastCreatedWs!;
+        const closeSpy = vi.spyOn(ws, 'close');
 
-      ws.simulateOpen();
-      vi.advanceTimersByTime(2000);
-      ws.simulateMessage(JSON.stringify({
-        type: 'session_ready',
-        payload: { session_id: 's-1', status: 'active' },
-      }));
-      expect(client.getStatus()).toBe('connected');
+        ws.simulateOpen();
+        vi.advanceTimersByTime(2000);
+        ws.simulateMessage(JSON.stringify({
+          type: 'session_ready',
+          payload: { session_id: 's-1', status: 'active' },
+        }));
+        expect(client.getStatus()).toBe('connected');
 
-      // Advance well past the original timeout; timer must not fire.
-      vi.advanceTimersByTime(10000);
-      expect(client.getStatus()).toBe('connected');
-      expect(statuses).not.toContain('disconnected_terminal');
-      expect(onDisconnect).not.toHaveBeenCalled();
-      expect(closeSpy).not.toHaveBeenCalled();
+        // Advance well past the original timeout; timer must not fire.
+        vi.advanceTimersByTime(10000);
+        expect(client.getStatus()).toBe('connected');
+        expect(statuses).not.toContain('disconnected_terminal');
+        expect(onDisconnect).not.toHaveBeenCalled();
+        expect(closeSpy).not.toHaveBeenCalled();
 
-      client.disconnect();
+        client.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('clears the timeout when a close frame arrives before expiry', () => {
       vi.useFakeTimers();
-      const onDisconnect = vi.fn();
-      const client = makeClient({
-        sessionReadyTimeoutMs: 5000,
-        onDisconnect,
-      });
+      try {
+        const onDisconnect = vi.fn();
+        const client = makeClient({
+          sessionReadyTimeoutMs: 5000,
+          onDisconnect,
+        });
 
-      client.connect();
-      const ws = lastCreatedWs!;
-      const closeSpy = vi.spyOn(ws, 'close');
+        client.connect();
+        const ws = lastCreatedWs!;
+        const closeSpy = vi.spyOn(ws, 'close');
 
-      ws.simulateOpen();
-      vi.advanceTimersByTime(1000);
-      ws.simulateClose(4009, 'Consent has not been recorded for this session.');
+        ws.simulateOpen();
+        vi.advanceTimersByTime(1000);
+        ws.simulateClose(4009, 'Consent has not been recorded for this session.');
 
-      expect(onDisconnect).toHaveBeenCalledTimes(1);
-      expect(onDisconnect).toHaveBeenCalledWith(expect.stringContaining('4009'));
+        expect(onDisconnect).toHaveBeenCalledTimes(1);
+        expect(onDisconnect).toHaveBeenCalledWith(expect.stringContaining('4009'));
 
-      // Advance past the original timeout; must not fire a second disconnect or close.
-      vi.advanceTimersByTime(10000);
-      expect(onDisconnect).toHaveBeenCalledTimes(1);
-      expect(closeSpy).not.toHaveBeenCalled();
+        // Advance past the original timeout; must not fire a second disconnect or close.
+        vi.advanceTimersByTime(10000);
+        expect(onDisconnect).toHaveBeenCalledTimes(1);
+        expect(closeSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

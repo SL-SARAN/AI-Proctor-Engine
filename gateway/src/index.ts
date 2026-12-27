@@ -8,8 +8,9 @@ export { SessionGatewayDO };
  *
  * 1. Edge-Side JWT Decode Purpose:
  *    The edge gateway decodes the unverified base64url payload segment of the
- *    `Sec-WebSocket-Protocol: proctoring-v1.{JWT}` header SOLELY to extract the
- *    `session_id` string for deterministic edge sharding (`idFromName(sessionId)`).
+ *    `proctoring-v1.{JWT}` entry in `Sec-WebSocket-Protocol` (sent alongside the
+ *    bare `proctoring-v1` marker) SOLELY to extract the `sid`/`session_id` string
+ *    for deterministic edge sharding (`idFromName(sessionId)`).
  *
  * 2. Zero Authority at Edge:
  *    The edge does NOT verify the cryptographic HMAC signature, check token expiration,
@@ -23,35 +24,40 @@ export { SessionGatewayDO };
  *    where it is promptly rejected with close code 4001 (`WS_CLOSE_AUTH_FAILED`).
  *
  * 4. Production vs Dev Extraction:
- *    In production, the canonical client connects via WebSocket subprotocol
- *    (`proctoring-v1.{JWT}`). The query-param fallback (`?session_id=...`) is strictly
- *    scoped to development and testing environments.
+ *    In production, the canonical client connects via WebSocket subprotocols
+ *    (`proctoring-v1` bare marker alongside `proctoring-v1.{JWT}`). The query-param
+ *    fallback (`?session_id=...`) is strictly scoped to development and testing environments.
  */
 export function extractSessionId(request: Request, env?: Env): string | null {
-  // 1. Primary & Canonical Production Path: Sec-WebSocket-Protocol: proctoring-v1.<jwt>
+  // 1. Primary & Canonical Production Path: bare `proctoring-v1` marker + `proctoring-v1.<jwt>`
   const subprotocolHeader = request.headers.get("Sec-WebSocket-Protocol");
   if (subprotocolHeader) {
     const protocols = subprotocolHeader.split(",").map((p) => p.trim());
-    for (const protocol of protocols) {
-      if (protocol.startsWith("proctoring-v1.")) {
-        const rawToken = protocol.slice("proctoring-v1.".length);
-        const parts = rawToken.split(".");
-        if (parts.length >= 2) {
-          try {
-            // Base64URL decode the JWT payload segment solely to extract session_id for DO sharding
-            const base64Url = parts[1];
-            const base64 = base64Url.replace(/-/g, "+").replace(/_/g, "/");
-            const jsonPayload = atob(base64);
-            const parsed = JSON.parse(jsonPayload) as SessionTokenPayload;
-            if (parsed) {
-              const sid = typeof parsed.sid === "string" ? parsed.sid : (typeof parsed.session_id === "string" ? parsed.session_id : null);
-              if (sid) {
-                return sid;
-              }
+    const matching = protocols.filter((p) => p.startsWith("proctoring-v1."));
+    if (matching.length === 1) {
+      const rawToken = matching[0].slice("proctoring-v1.".length);
+      const parts = rawToken.split(".");
+      if (parts.length >= 2) {
+        try {
+          // Base64URL decode the JWT payload segment solely to extract sid/session_id for DO sharding
+          const base64Url = parts[1];
+          const padded = base64Url.padEnd(
+            base64Url.length + ((4 - (base64Url.length % 4)) % 4),
+            "="
+          );
+          const base64 = padded.replace(/-/g, "+").replace(/_/g, "/");
+          const jsonPayload = atob(base64);
+          const parsed = JSON.parse(jsonPayload) as SessionTokenPayload;
+          if (parsed) {
+            const sid = typeof parsed.sid === "string"
+              ? parsed.sid
+              : (typeof parsed.session_id === "string" ? parsed.session_id : null);
+            if (sid) {
+              return sid;
             }
-          } catch {
-            // If token payload cannot be parsed, return null
           }
+        } catch {
+          // If token payload cannot be parsed, return null
         }
       }
     }
