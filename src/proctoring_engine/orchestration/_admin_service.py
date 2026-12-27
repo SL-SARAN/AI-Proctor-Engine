@@ -69,7 +69,7 @@ from proctoring_engine.orchestration._schemas import (
 )
 from proctoring_engine.orchestration._state_machine import (
     InvalidSessionTransition,
-    assert_transition,
+    apply_transition,
 )
 
 
@@ -542,10 +542,17 @@ def record_proctor_review(
     db.add(review)
     db.flush()  # populate review.id; not committed yet
 
-    session = db.get(ExamSession, flag.exam_session_id)
+    with db.no_autoflush:
+        session = db.execute(
+            select(ExamSession)
+            .where(ExamSession.id == flag.exam_session_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
     if session is None:
         # FK is ON DELETE CASCADE for Flag → ExamSession, so this
         # branch is unreachable in normal operation.  Defensive.
+        db.rollback()
         raise FlagNotFoundError(
             f"session {flag.exam_session_id!s} does not exist"
         )
@@ -556,17 +563,21 @@ def record_proctor_review(
         SessionStatus.COMPLETED,
     ):
         try:
-            assert_transition(session.status, SessionStatus.UNDER_REVIEW)
+            apply_transition(
+                session, SessionStatus.UNDER_REVIEW, db=db, commit=False
+            )
         except InvalidSessionTransition as exc:
+            db.rollback()
             raise ReviewTransitionError(str(exc)) from exc
-        session.status = SessionStatus.UNDER_REVIEW
         new_status = session.status
     elif decision_value == "overturned" and session.status == SessionStatus.TERMINATED:
         try:
-            assert_transition(session.status, SessionStatus.REINSTATED)
+            apply_transition(
+                session, SessionStatus.REINSTATED, db=db, commit=False
+            )
         except InvalidSessionTransition as exc:
+            db.rollback()
             raise ReviewTransitionError(str(exc)) from exc
-        session.status = SessionStatus.REINSTATED
         new_status = session.status
 
     db.commit()

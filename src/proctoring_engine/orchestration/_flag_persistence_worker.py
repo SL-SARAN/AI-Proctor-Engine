@@ -300,7 +300,7 @@ class FlagPersistenceWorker:
 
         db = self._get_db()
         try:
-            exam_session = self._resolve_session(db)
+            exam_session = self._resolve_session(db, for_update=True)
             if exam_session is None:
                 logger.error(
                     "FlagPersistenceWorker: exam session %s not found; "
@@ -374,35 +374,27 @@ class FlagPersistenceWorker:
         ``TERMINATED`` (including re-termination from ``REINSTATED``)
         appends a new ``TerminationRecord`` linked to the triggering
         flag.  If ``apply_transition`` rejects the move (e.g. session
-        already ``TERMINATED`` or ``UNDER_REVIEW``), we discard the
-        staged record, log a warning, and commit only the flag without
-        raising, bumping ``error_count``, or firing the kill-switch
-        callback.
+        already ``TERMINATED`` or ``UNDER_REVIEW``), we log a warning
+        and commit only the flag (without inserting a
+        ``TerminationRecord``), without raising, bumping
+        ``error_count``, or firing the kill-switch callback.
 
         The kill-switch callback is invoked last, after the transaction
         commits.  If the callback raises, we log and continue — the
         record is the durable evidence; callback failure is not a
         persistence failure.
         """
-        termination = TerminationRecord(
-            exam_session_id=exam_session.id,
-            triggering_flag_id=flag.id,
-            reason=decision.rule_code,
-        )
-        db.add(termination)
         try:
-            # IMPORTANT: apply_transition() calls db.commit() internally,
-            # which is what atomically commits the entire transaction:
-            # TelemetryEvent rows, Flag, FlagTelemetryEvent links,
-            # accumulated_medium_score delta, TerminationRecord, and the
-            # ExamSession.status -> TERMINATED transition. Do not remove
-            # or decouple that commit without committing all of them
-            # together explicitly.
-            apply_transition(exam_session, SessionStatus.TERMINATED, db=db)
+            # Acquire the row lock and validate the fresh DB status FIRST
+            # (with commit=False) so TerminationRecord is never staged or
+            # auto-flushed if a concurrent writer already moved the session
+            # to a non-terminable status.
+            apply_transition(
+                exam_session, SessionStatus.TERMINATED, db=db, commit=False
+            )
         except InvalidSessionTransition as exc:
             # Transition rejected (e.g. already TERMINATED or UNDER_REVIEW):
-            # discard the staged TerminationRecord and keep only the flag.
-            db.expunge(termination)
+            # keep only the flag without inserting a TerminationRecord.
             logger.warning(
                 "FlagPersistenceWorker: cannot transition session %s to "
                 "terminated on flag %s (%s); keeping flag only.",
@@ -414,6 +406,16 @@ class FlagPersistenceWorker:
             db.refresh(flag)
             return
 
+        termination = TerminationRecord(
+            exam_session_id=exam_session.id,
+            triggering_flag_id=flag.id,
+            reason=decision.rule_code,
+        )
+        db.add(termination)
+        # Single atomic commit for TelemetryEvent rows, Flag,
+        # FlagTelemetryEvent links, accumulated_medium_score delta,
+        # ExamSession.status -> TERMINATED, and TerminationRecord.
+        db.commit()
         db.refresh(flag)
         db.refresh(termination)
 
@@ -428,11 +430,28 @@ class FlagPersistenceWorker:
                     "was committed but the WS message was not delivered."
                 )
 
-    def _resolve_session(self, db: Session) -> ExamSession | None:
-        """Look up the ExamSession by id; return None if missing."""
-        return db.get(
-            ExamSession, self._dispatcher._config.context.exam_session_id
-        )
+    def _resolve_session(
+        self, db: Session, *, for_update: bool = False
+    ) -> ExamSession | None:
+        """Look up the ExamSession by id; return None if missing.
+
+        When ``for_update=True``, acquires ``SELECT ... FOR UPDATE``
+        *before* inserting FK-referencing ``TelemetryEvent`` or ``Flag``
+        rows so concurrent persistence workers on the same session do
+        not deadlock upgrading ``FOR KEY SHARE`` -> ``FOR UPDATE`` on
+        PostgreSQL, and ``accumulated_medium_score`` is updated under
+        the row lock.
+        """
+        sid = self._dispatcher._config.context.exam_session_id
+        if for_update:
+            from sqlalchemy import select as _select
+
+            return db.execute(
+                _select(ExamSession)
+                .where(ExamSession.id == sid)
+                .with_for_update()
+            ).scalar_one_or_none()
+        return db.get(ExamSession, sid)
 
     def _insert_telemetry_event(
         self,

@@ -173,12 +173,31 @@ def _lookup_session(
     )
 
 
-def _activate_session(db: Session, exam_session: ExamSession) -> None:
-    """Transition a PENDING session to ACTIVE on first WebSocket connect."""
+def _activate_session(db: Session, exam_session: ExamSession) -> bool:
+    """Transition a PENDING session to ACTIVE on first WebSocket connect.
+
+    Uses ``SELECT status FROM exam_sessions WHERE id = :id FOR UPDATE``
+    inside ``db.no_autoflush`` (via :func:`apply_transition`) so
+    concurrent handshakes cannot race past a non-PENDING transition.
+
+    Returns ``True`` if the session remains connectable, ``False`` if a
+    concurrent request moved it to a non-connectable status.
+    """
+    from proctoring_engine.orchestration._state_machine import (
+        InvalidSessionTransition,
+        apply_transition,
+    )
 
     if exam_session.status == SessionStatus.PENDING:
-        exam_session.status = SessionStatus.ACTIVE
-        db.commit()
+        try:
+            apply_transition(exam_session, SessionStatus.ACTIVE, db=db)
+        except InvalidSessionTransition:
+            # A concurrent request already moved the session out of PENDING
+            # (e.g. another handshake activated it or an admin terminated it).
+            db.rollback()
+            db.refresh(exam_session)
+            return exam_session.status in _CONNECTABLE_STATUSES
+    return exam_session.status in _CONNECTABLE_STATUSES
 
 
 # ---------------------------------------------------------------------------
@@ -380,30 +399,62 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
             # Handle the three cases based on identity backend availability and override status
             if identity_backend_available:
                 # Case 1: Backend available - proceed normally
-                _activate_session(db, exam_session)
+                if not _activate_session(db, exam_session):
+                    await websocket.close(
+                        code=WS_CLOSE_SESSION_INVALID,
+                        reason="Session not found or in terminal state.",
+                    )
+                    return
                 # Note: identity_verification_status will be set to PENDING_CHECK by default
                 # and updated to VERIFIED/FAILED_TO_MATCH by the aggregator later
             elif valid_override_exists:
-                # Case 2: Backend unavailable but valid override exists
-                exam_session.identity_verification_status = IdentityVerificationStatus.UNAVAILABLE
-                _activate_session(db, exam_session)
+                # Case 2: Backend unavailable but valid override exists.
+                # Activate FIRST so a concurrent PENDING -> ACTIVE rollback
+                # cannot wipe identity_verification_status, then persist
+                # UNAVAILABLE unconditionally (covers ACTIVE/REINSTATED too).
+                if not _activate_session(db, exam_session):
+                    await websocket.close(
+                        code=WS_CLOSE_SESSION_INVALID,
+                        reason="Session not found or in terminal state.",
+                    )
+                    return
+                exam_session.identity_verification_status = (
+                    IdentityVerificationStatus.UNAVAILABLE
+                )
+                db.commit()
                 # Signal to the dispatcher that identity backend is unavailable
                 # so it emits the mandatory-review flag
                 identity_backend_unavailable = True
             else:
                 # Case 3: Backend unavailable and no valid override
-                # Transition session to TERMINATED with specific reason
-                exam_session.status = SessionStatus.TERMINATED
+                # Transition session to TERMINATED atomically under row lock.
                 from proctoring_engine.models import TerminationRecord
-                termination_record = TerminationRecord(
-                    exam_session_id=exam_session.id,
-                    triggering_flag_id=None,  # No flag triggered this termination
-                    reason="identity_backend_unavailable_no_override",
-                    client_delivery_status=DeliveryStatus.SENT,  # We're about to send the close
-                    lms_delivery_status=DeliveryStatus.SENT,
+                from proctoring_engine.orchestration._state_machine import (
+                    InvalidSessionTransition,
+                    apply_transition,
                 )
-                db.add(termination_record)
-                db.commit()
+
+                try:
+                    apply_transition(
+                        exam_session,
+                        SessionStatus.TERMINATED,
+                        db=db,
+                        commit=False,
+                    )
+                except InvalidSessionTransition:
+                    # A concurrent handshake or admin action already moved
+                    # the session to a terminal state; still close 4008.
+                    db.rollback()
+                else:
+                    termination_record = TerminationRecord(
+                        exam_session_id=exam_session.id,
+                        triggering_flag_id=None,  # No flag triggered this termination
+                        reason="identity_backend_unavailable_no_override",
+                        client_delivery_status=DeliveryStatus.SENT,  # We're about to send the close
+                        lms_delivery_status=DeliveryStatus.SENT,
+                    )
+                    db.add(termination_record)
+                    db.commit()
 
                 # Structured observability log line at WARNING level.
                 logger.warning(

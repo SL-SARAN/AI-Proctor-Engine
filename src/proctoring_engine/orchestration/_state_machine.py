@@ -29,7 +29,9 @@ from __future__ import annotations
 
 from typing import Final
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 
 from proctoring_engine.models import ExamSession, SessionStatus
 
@@ -124,22 +126,38 @@ def apply_transition(
     target: SessionStatus,
     *,
     db: Session,
+    commit: bool = True,
 ) -> None:
-    """Move ``exam_session.status`` to ``target`` and commit.
+    """Lock ``exam_session`` row, validate transition, update status, and optionally commit.
 
-    Asserts the transition is allowed *before* mutating the ORM
-    field, so a rejected move raises on a stale read rather than
-    leaving a partial state in the session.  Commits on success;
-    the caller's transaction is the unit of work.
+    Issues ``SELECT status FROM exam_sessions WHERE id = :id FOR UPDATE``
+    inside ``db.no_autoflush`` so concurrent transitions serialize on
+    PostgreSQL and ``assert_transition`` always inspects the fresh,
+    locked database status rather than a potentially stale ORM attribute.
 
-    The validation is purely in-memory; the SQL-level ``session_status``
-    enum constraint already rejects values outside the enum
-    regardless of what the application does.
+    On SQLite, ``FOR UPDATE`` is ignored by the engine, so concurrency
+    safety must be verified against PostgreSQL; the fresh scalar read
+    still protects against stale cached ORM state in SQLite tests.
+
+    Pass ``commit=False`` when the caller needs to include additional
+    writes (e.g. ``TerminationRecord`` or ``ProctorReview``) in the same
+    transaction before calling ``db.commit()``.
     """
 
-    assert_transition(exam_session.status, target)
+    with db.no_autoflush:
+        locked_status = db.execute(
+            select(ExamSession.status)
+            .where(ExamSession.id == exam_session.id)
+            .with_for_update()
+        ).scalar_one()
+    assert_transition(locked_status, target)
+    # Sync committed_state to the locked DB value before assigning target so
+    # SQLAlchemy always emits the UPDATE even when the stale in-memory ORM
+    # attribute already happened to equal ``target``.
+    set_committed_value(exam_session, "status", locked_status)
     exam_session.status = target
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def allowed_targets(current: SessionStatus) -> frozenset[SessionStatus]:

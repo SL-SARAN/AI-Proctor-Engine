@@ -89,7 +89,7 @@ class TestFlagPersistenceWorker:
 
         db = MagicMock()
         session = MagicMock(spec=ExamSession, id=uuid.uuid4())
-        db.get.return_value = session
+        db.execute.return_value.scalar_one_or_none.return_value = session
 
         worker = FlagPersistenceWorker(dispatcher=dispatcher, get_db=lambda: db)
 
@@ -133,7 +133,7 @@ class TestFlagPersistenceWorker:
         dispatcher.flag_decisions = queue.Queue()
 
         db = MagicMock()
-        db.get.return_value = None  # Missing session
+        db.execute.return_value.scalar_one_or_none.return_value = None  # Missing session
 
         worker = FlagPersistenceWorker(dispatcher=dispatcher, get_db=lambda: db)
         dispatcher.flag_decisions.put(_make_persisted_flag(uuid.uuid4()))
@@ -161,7 +161,9 @@ class TestFlagPersistenceWorker:
         dispatcher.flag_decisions = queue.Queue()
 
         db = MagicMock()
-        db.get.return_value = MagicMock(spec=ExamSession, id=uuid.uuid4())
+        db.execute.return_value.scalar_one_or_none.return_value = MagicMock(
+            spec=ExamSession, id=uuid.uuid4()
+        )
         db.flush.side_effect = [IntegrityError("stmt", "params", "orig"), None]
         # Make begin_nested a viable context manager
         db.begin_nested.return_value.__enter__.return_value = MagicMock()
@@ -194,7 +196,9 @@ class TestFlagPersistenceWorker:
 
         # A DB that blows up on commit
         db = MagicMock()
-        db.get.return_value = MagicMock(spec=ExamSession, id=uuid.uuid4())
+        db.execute.return_value.scalar_one_or_none.return_value = MagicMock(
+            spec=ExamSession, id=uuid.uuid4()
+        )
         db.commit.side_effect = Exception("Boom")
 
         worker = FlagPersistenceWorker(dispatcher=dispatcher, get_db=lambda: db)

@@ -134,7 +134,7 @@ from proctoring_engine.orchestration._schemas import (
 from proctoring_engine.orchestration._settings import OrchestrationSettings
 from proctoring_engine.orchestration._state_machine import (
     InvalidSessionTransition,
-    assert_transition,
+    apply_transition,
 )
 
 
@@ -284,14 +284,14 @@ def build_orchestration_router(deps: _OrchestrationDeps) -> APIRouter:
             except FlagPersistenceError as exc:
                 raise _http_error("flag_not_found", str(exc)) from exc
             try:
-                assert_transition(
-                    session.status, SessionStatus.TERMINATED
+                apply_transition(
+                    session, SessionStatus.TERMINATED, db=db, commit=False
                 )
             except InvalidSessionTransition as exc:
+                db.rollback()
                 raise _http_error(
                     "invalid_session_transition", str(exc)
                 ) from exc
-            session.status = SessionStatus.TERMINATED
             session.ended_at = datetime.now(timezone.utc)
             termination = TerminationRecord(
                 exam_session_id=session.id,
@@ -443,9 +443,10 @@ def build_orchestration_router(deps: _OrchestrationDeps) -> APIRouter:
         request: CreateProctorReviewRequest = Body(...),
         admin: Any = Depends(admin_role_dep),
     ) -> ProctorReviewCreatedResponse:
+        db = deps.get_db()
         try:
             result = record_proctor_review(
-                deps.get_db(),
+                db,
                 flag_id=flag_id,
                 decision_value=request.decision.value,
                 notes=request.notes,
@@ -453,8 +454,10 @@ def build_orchestration_router(deps: _OrchestrationDeps) -> APIRouter:
                 now=datetime.now(timezone.utc),
             )
         except FlagNotFoundError as exc:
+            db.rollback()
             raise _http_error("flag_not_found", str(exc)) from exc
         except ReviewTransitionError as exc:
+            db.rollback()
             raise _http_error(
                 "review_transition_error", str(exc)
             ) from exc
