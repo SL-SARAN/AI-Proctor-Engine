@@ -71,6 +71,7 @@ class TestFlagPersistenceWorker:
 
     def test_worker_lifecycle(self) -> None:
         dispatcher = MagicMock()
+        dispatcher.flag_decisions = queue.Queue()
         worker = FlagPersistenceWorker(dispatcher=dispatcher, get_db=MagicMock())
         assert worker._thread is None
         worker.start()

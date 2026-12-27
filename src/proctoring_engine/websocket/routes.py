@@ -58,7 +58,10 @@ import math
 import time
 import uuid as _uuid
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from proctoring_engine.fusion.state_store import AggregatorStateStore
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 from sqlalchemy import func
@@ -149,6 +152,7 @@ class _WsRouterDeps:
     heartbeat_timeout_seconds: float = 15.0
     kill_switch_close_grace_seconds: float = 5.0
     lease_store: ConnectionLeaseStore | None = None
+    agg_state_store: AggregatorStateStore | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -327,6 +331,15 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
         else InMemoryConnectionLeaseStore(
             ttl_seconds=max(1, math.ceil(ttl_seconds))
         )
+    )
+    from proctoring_engine.fusion.state_store import (
+        InMemoryAggregatorStateStore,
+    )
+
+    agg_state_store: AggregatorStateStore = (
+        deps.agg_state_store
+        if deps.agg_state_store is not None
+        else InMemoryAggregatorStateStore()
     )
 
     @router.websocket("/ws")
@@ -641,10 +654,105 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                 exam_reference=exam_reference,
                 policy_config_id=policy_config_id,
             )
+            from proctoring_engine.fusion.state_store import (
+                clear_termination_flags_for_reinstate,
+                latest_overturned_review,
+                rehydrate_snapshot_from_db,
+            )
+
+            # Rehydrate aggregator state: Redis/hot store first, Postgres
+            # fallback on cache miss so a pod restart or cache flush never
+            # resets a student's strike history.  DB is already closed
+            # while awaiting the hot-store read.
+            try:
+                initial_snapshot = await asyncio.to_thread(
+                    agg_state_store.load, claims.session_id
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to load aggregator snapshot from hot store for "
+                    "session %s; falling back to database reconstruction.",
+                    claims.session_id,
+                )
+                initial_snapshot = None
+            cache_miss = initial_snapshot is None
+
+            def _load_db_rehydration() -> tuple[bool, dict[str, Any] | None, str | None]:
+                db_rehydrate = deps.get_db()
+                try:
+                    rehydrated_session = _lookup_session(
+                        db_rehydrate, claims.session_id
+                    )
+                    if rehydrated_session is None:
+                        return False, None, None
+                    overturned = (
+                        latest_overturned_review(db_rehydrate, rehydrated_session.id)
+                        if session_status_value == SessionStatus.REINSTATED.value
+                        else None
+                    )
+                    reinstate_id = overturned[0] if overturned is not None else None
+                    rebuilt = (
+                        rehydrate_snapshot_from_db(
+                            db_rehydrate,
+                            rehydrated_session,
+                            policy=policy_snapshot,
+                        )
+                        if cache_miss
+                        else None
+                    )
+                    return True, rebuilt, reinstate_id
+                finally:
+                    db_rehydrate.close()
+
+            latest_reinstate_id: str | None = None
+            if cache_miss or session_status_value == SessionStatus.REINSTATED.value:
+                still_connectable, rebuilt_snap, latest_reinstate_id = (
+                    await asyncio.to_thread(_load_db_rehydration)
+                )
+                if not still_connectable:
+                    await websocket.close(
+                        code=WS_CLOSE_SESSION_INVALID,
+                        reason="Session not found or in terminal state.",
+                    )
+                    return
+                if cache_miss:
+                    initial_snapshot = rebuilt_snap
+
+            if (
+                initial_snapshot is not None
+                and session_status_value == SessionStatus.REINSTATED.value
+                and latest_reinstate_id is not None
+                and initial_snapshot.get("last_reinstate_id") != latest_reinstate_id
+            ):
+                initial_snapshot = clear_termination_flags_for_reinstate(
+                    initial_snapshot, reinstate_id=latest_reinstate_id
+                )
+                try:
+                    await asyncio.to_thread(
+                        agg_state_store.save, claims.session_id, initial_snapshot
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to persist reinstated aggregator snapshot for %s.",
+                        claims.session_id,
+                    )
+            elif cache_miss and initial_snapshot is not None:
+                try:
+                    await asyncio.to_thread(
+                        agg_state_store.save, claims.session_id, initial_snapshot
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to warm aggregator snapshot cache for %s.",
+                        claims.session_id,
+                    )
+
             dispatcher_config = FrameDispatcherConfig(
                 policy_snapshot=policy_snapshot,
                 context=context,
                 identity_backend_unavailable=identity_backend_unavailable,
+                state_store=agg_state_store,
+                initial_snapshot=initial_snapshot,
             )
             # Per-connection buffer so concurrent exam sessions never steal or
             # cross-contaminate each other's buffered telemetry events.
@@ -775,11 +883,11 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                     await kill_switch_drain_task
                 except asyncio.CancelledError:
                     pass
-                # Stop the dispatcher + persistence worker.  These run
-                # in their own threads and have a bounded drain timeout
-                # to prevent blocking shutdown.
-                persistence_worker.stop(timeout=5.0)
+                # Stop the dispatcher first so it stops producing flags,
+                # then stop the persistence worker.  Both run in their own
+                # threads with bounded drain timeouts to avoid blocking shutdown.
                 dispatcher.stop(timeout=5.0)
+                persistence_worker.stop(timeout=5.0)
                 heartbeat_task.cancel()
                 try:
                     await heartbeat_task

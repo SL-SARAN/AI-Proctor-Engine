@@ -45,12 +45,15 @@ class GazeAwayEvent:
     Attributes
     ----------
     started_at_ms:
-        Monotonic timestamp (in milliseconds) of the first
-        ``off_screen`` frame in this episode.
+        UTC wall-clock epoch timestamp (in milliseconds) of the first
+        ``off_screen`` frame in this episode. Uses wall-clock time
+        (not ``time.monotonic()``) so rolling windows remain valid
+        when a session reconnects to a different worker/pod.
     ended_at_ms:
-        Monotonic timestamp of the last ``off_screen`` frame before
-        the student returned on-screen (or the most recent frame if
-        the episode is still active at the time of creation).
+        UTC wall-clock epoch timestamp (in milliseconds) of the last
+        ``off_screen`` frame before the student returned on-screen (or
+        the most recent frame if the episode is still active at the
+        time of creation).
     contributing_event_ids:
         ``TelemetryEvent.id`` values that contributed to this episode.
     """

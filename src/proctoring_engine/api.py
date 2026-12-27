@@ -61,6 +61,12 @@ from proctoring_engine.orchestration import (
     get_orchestration_settings,
 )
 from proctoring_engine.orchestration._routes import _OrchestrationDeps
+from proctoring_engine.fusion.state_store import (
+    AggregatorStateStore,
+    DEFAULT_AGG_STATE_TTL_SECONDS,
+    InMemoryAggregatorStateStore,
+    RedisAggregatorStateStore,
+)
 from proctoring_engine.websocket import (
     ConnectionLeaseStore,
     DEFAULT_LEASE_TTL_SECONDS,
@@ -160,6 +166,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     http_client: httpx.AsyncClient | None = None
     redis_client: object | None = None
+    redis_sync_client: object | None = None
 
     # ---- Database session factory --------------------------------------
     # Install the production SessionLocal factory unless a caller/test
@@ -179,19 +186,27 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
     else:
         lease_store: ConnectionLeaseStore
+        agg_state_store: AggregatorStateStore
         if settings.state_store_backend == "redis":
             # Lazy-import redis so the dependency isn't required when
             # running on the in-memory backend (the dev default).
             try:
+                import redis as redis_sync
                 import redis.asyncio as redis_asyncio
             except ImportError as exc:  # pragma: no cover - defensive
                 raise RuntimeError(
-                    "redis.asyncio is required for the 'redis' launch-state "
-                    "backend; install the redis package"
+                    "redis is required for the 'redis' state backend; "
+                    "install the redis package"
                 ) from exc
             redis_client = redis_asyncio.from_url(
                 settings.redis_url,
                 decode_responses=False,
+            )
+            redis_sync_client = redis_sync.from_url(
+                settings.redis_url,
+                decode_responses=True,
+                socket_timeout=2.0,
+                socket_connect_timeout=2.0,
             )
             state_store = RedisLaunchStateStore(
                 client=redis_client,
@@ -201,8 +216,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 client=redis_client,
                 ttl_seconds=DEFAULT_LEASE_TTL_SECONDS,
             )
+            agg_state_store = RedisAggregatorStateStore(
+                client=redis_sync_client,
+                ttl_seconds=DEFAULT_AGG_STATE_TTL_SECONDS,
+            )
             logger.info(
-                "LaunchStateStore and ConnectionLeaseStore wired to Redis at %s",
+                "LaunchStateStore, ConnectionLeaseStore, and "
+                "AggregatorStateStore wired to Redis at %s",
                 settings.redis_url,
             )
         else:
@@ -211,6 +231,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
             lease_store = InMemoryConnectionLeaseStore(
                 ttl_seconds=DEFAULT_LEASE_TTL_SECONDS
+            )
+            agg_state_store = InMemoryAggregatorStateStore(
+                ttl_seconds=DEFAULT_AGG_STATE_TTL_SECONDS
             )
         jwks_cache = JwksCache()
         discovery_cache = OidcDiscoveryCache()
@@ -239,6 +262,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             get_db=_db_session_factory,
             event_buffer=event_buffer,
             lease_store=lease_store,
+            agg_state_store=agg_state_store,
         )
         app.include_router(build_ws_router(ws_deps))
 
@@ -332,8 +356,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     finally:
         if http_client is not None:
             await http_client.aclose()
-        if redis_client is not None:
-            await redis_client.aclose()  # type: ignore[attr-defined]
+        try:
+            if redis_client is not None:
+                await redis_client.aclose()  # type: ignore[attr-defined]
+        finally:
+            if redis_sync_client is not None:
+                redis_sync_client.close()  # type: ignore[attr-defined]
 
 
 app = FastAPI(

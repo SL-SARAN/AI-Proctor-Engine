@@ -62,9 +62,11 @@ write the immutable ``Flag`` row.
 
 from __future__ import annotations
 
+import json
 import logging
 import queue
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -79,6 +81,7 @@ from proctoring_engine.fusion.aggregator import (
     SessionAggregator,
     SessionContext,
 )
+from proctoring_engine.fusion.state_store import AggregatorStateStore
 from proctoring_engine.inference._types import (
     BrowserEventResult,
     ConfidenceInterval,
@@ -185,6 +188,11 @@ class FrameDispatcherConfig:
     # mandatory-review flag for identity_check_unavailable.
     identity_backend_unavailable: bool = False
 
+    # Optional persistent snapshot store (Redis in prod, in-memory in dev)
+    # so reconnects and pod restarts preserve escalation-ladder state.
+    state_store: AggregatorStateStore | None = None
+    initial_snapshot: dict[str, Any] | None = None
+
 
 # ---------------------------------------------------------------------------
 # FrameDispatcher
@@ -231,6 +239,16 @@ class FrameDispatcher:
             policy=config.policy_snapshot,
             context=config.context,
         )
+        self._state_store = config.state_store
+        self._last_snapshot_json: str | None = None
+        if config.initial_snapshot is not None:
+            self.aggregator.from_snapshot(config.initial_snapshot)
+            self._last_snapshot_json = json.dumps(
+                self.aggregator.to_snapshot(),
+                separators=(",", ":"),
+                sort_keys=True,
+                allow_nan=False,
+            )
         self._scheduler = ModalityScheduler(
             head_pose_period=config.head_pose_period,
             object_detection_period=config.object_detection_period,
@@ -338,12 +356,6 @@ class FrameDispatcher:
             self._config.context.exam_session_id,
         )
 
-        # Emit mandatory-review flag for identity backend unavailable at session start.
-        # This happens when the identity backend couldn't be constructed but a valid
-        # override exists - the session proceeds but requires proctor review.
-        if self._config.identity_backend_unavailable:
-            self._emit_identity_unavailable_flag()
-
     def stop(self, timeout: float = 5.0) -> None:
         """Stop the dispatch loop and wait for the thread to exit."""
         self._stop_event.set()
@@ -412,6 +424,19 @@ class FrameDispatcher:
 
     def _run_loop(self) -> None:
         """Poll the buffer, dispatch to runners, push decisions to the queue."""
+        # Emit mandatory-review flag on the worker thread before draining
+        # any events so aggregator mutation and Redis persistence never race
+        # with the caller/event-loop thread.
+        if self._config.identity_backend_unavailable:
+            try:
+                self._emit_identity_unavailable_flag()
+            except Exception:
+                logger.exception(
+                    "Failed to emit identity_check_unavailable flag for session %s.",
+                    self._config.context.exam_session_id,
+                )
+                self._error_count += 1
+
         while not self._stop_event.is_set():
             try:
                 batch = self._buffer.drain()
@@ -446,33 +471,19 @@ class FrameDispatcher:
 
         Called once at dispatcher start when the identity backend was
         unavailable at session start but a valid override exists.
-        The session proceeds but requires proctor review.
+        Guarded by ``aggregator.identity_unavailable_fired`` so a
+        reconnect does not emit duplicate mandatory-review flags.
         """
-        from proctoring_engine.fusion.aggregator import (
-            RULE_IDENTITY_CHECK_UNAVAILABLE,
-        )
-        from proctoring_engine.fusion._types import FlagDecision
-        from proctoring_engine.inference._types import ConfidenceInterval
-
-        decision = FlagDecision(
-            rule_code=RULE_IDENTITY_CHECK_UNAVAILABLE,
-            severity="medium",
-            confidence=ConfidenceInterval(lower=1.0, score=1.0, upper=1.0),
-            triggered_termination=False,
-            detail={
-                "reason": (
-                    "identity backend unavailable at session start; "
-                    "override exists, mandatory review required"
-                ),
-            },
-            contributing_event_ids=(),
-        )
-
-        # Enqueue as a PersistedFlag with no backing BufferedEvent so the
-        # FlagPersistenceWorker can persist it without a dangling FK.
-        self.flag_decisions.put_nowait(
-            PersistedFlag(decision=decision, contributing_events=())
-        )
+        decisions = self.aggregator.process_identity_check_unavailable()
+        if not decisions:
+            return
+        for decision in decisions:
+            # Enqueue as a PersistedFlag with no backing BufferedEvent so the
+            # FlagPersistenceWorker can persist it without a dangling FK.
+            self.flag_decisions.put_nowait(
+                PersistedFlag(decision=decision, contributing_events=())
+            )
+        self._persist_state_if_changed()
         logger.info(
             "Emitted identity_check_unavailable flag for session %s.",
             self._config.context.exam_session_id,
@@ -506,6 +517,8 @@ class FrameDispatcher:
                 "FrameDispatcher ignoring message of type %s.",
                 type(message).__name__,
             )
+            return
+        self._persist_state_if_changed()
 
     # -----------------------------------------------------------------
     # Per-message-type dispatchers
@@ -728,6 +741,28 @@ class FrameDispatcher:
     # Helpers
     # -----------------------------------------------------------------
 
+    def _persist_state_if_changed(self) -> None:
+        """Persist the aggregator snapshot whenever its serialized state changes."""
+        if self._state_store is None:
+            return
+        try:
+            snapshot = self.aggregator.to_snapshot()
+            serialized = json.dumps(
+                snapshot, separators=(",", ":"), sort_keys=True, allow_nan=False
+            )
+            if serialized == self._last_snapshot_json:
+                return
+            self._state_store.save(
+                str(self._config.context.exam_session_id),
+                snapshot,
+            )
+            self._last_snapshot_json = serialized
+        except Exception:
+            logger.exception(
+                "Failed to persist aggregator snapshot for session %s.",
+                self._config.context.exam_session_id,
+            )
+
     def _emit(
         self,
         decisions: list[FlagDecision],
@@ -771,14 +806,18 @@ def _confidence_from_float(score: float) -> ConfidenceInterval:
 
 
 def _captured_at_ms(message: Any) -> int:
-    """Extract a millisecond timestamp from the envelope's captured_at field."""
+    """Extract a UTC wall-clock epoch millisecond timestamp.
+
+    Uses ``message.captured_at`` when present, falling back to
+    ``time.time() * 1000`` (never ``time.monotonic()``) so rolling
+    gaze windows stay valid across reconnects to different pods.
+    """
     ts = getattr(message, "captured_at", None)
     if isinstance(ts, datetime):
-        # Wall-clock captured_at — convert to monotonic epoch ms.
-        # Real production code would convert to a per-session-relative
-        # timestamp; this is a safe default that always grows.
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
         return int(ts.timestamp() * 1000)
-    return 0
+    return int(time.time() * 1000)
 
 
 def _decode_pcm(message: TelemetryAudioChunk) -> np.ndarray:

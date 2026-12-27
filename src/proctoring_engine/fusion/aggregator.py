@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import collections
 import logging
+import math
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Final
@@ -218,7 +219,6 @@ class SessionAggregator:
         # ``liveness_confirmation_frames`` and the window is full of
         # spoof frames. A real frame resets this to 0.
         self._liveness_spoof_run_length: int = 0
-        self._identity_unavailable_fired: bool = False
 
         # --- Path 5: identity match ---
         self._identity_window: collections.deque[IdentityMatchResult] = collections.deque()
@@ -229,7 +229,11 @@ class SessionAggregator:
         # --- Path 6: audio ---
         # Audio anomalies just accumulate score, they don't have a multi-frame
         # window here (the audio chunk itself is already a window).
-        pass
+
+        # Tracks the latest OVERTURNED ProctorReview.id whose reinstate
+        # cleared termination flags/windows so subsequent reconnects while
+        # still REINSTATED do not wipe newly accumulated strikes.
+        self._last_reinstate_id: str | None = None
 
     # -- Accessors for testing / observability --
 
@@ -247,6 +251,336 @@ class SessionAggregator:
     def consecutive_second_person_frames(self) -> int:
         """Current consecutive second-person frame count."""
         return self._consecutive_second_person_frames
+
+    @property
+    def second_person_fired(self) -> bool:
+        """Whether the zero-tolerance second-person flag has fired."""
+        return self._second_person_fired
+
+    @property
+    def gaze_termination_fired(self) -> bool:
+        """Whether the gaze-away termination flag has fired."""
+        return self._gaze_termination_fired
+
+    @property
+    def identity_mismatch_fired(self) -> bool:
+        """Whether the identity-mismatch termination flag has fired."""
+        return self._identity_mismatch_fired
+
+    @property
+    def identity_unavailable_fired(self) -> bool:
+        """Whether the identity-unavailable mandatory-review flag has fired."""
+        return self._identity_unavailable_fired
+
+    @property
+    def liveness_spoof_run_length(self) -> int:
+        """Current consecutive spoof frame run length."""
+        return self._liveness_spoof_run_length
+
+    # -- Snapshot serialization / rehydration (cross-pod safe) --
+
+    def to_snapshot(self) -> dict[str, Any]:
+        """Serialize all mutable aggregator state to a JSON-safe dict.
+
+        Rolling-window timestamps (``gaze_off_start_ms`` and
+        ``GazeAwayEvent.{started_at_ms, ended_at_ms}``) are UTC
+        wall-clock epoch milliseconds so they remain meaningful when
+        rehydrated on a different pod/process after a reconnect.
+        """
+        return {
+            "version": 1,
+            "accumulated_score": float(self._accumulated_score),
+            "consecutive_second_person_frames": int(
+                self._consecutive_second_person_frames
+            ),
+            "second_person_event_ids": [
+                str(eid) for eid in self._second_person_event_ids
+            ],
+            "second_person_fired": bool(self._second_person_fired),
+            "gaze_off_start_ms": (
+                int(self._gaze_off_start_ms)
+                if self._gaze_off_start_ms is not None
+                else None
+            ),
+            "gaze_off_event_ids": [
+                str(eid) for eid in self._gaze_off_event_ids
+            ],
+            "gaze_away_events": [
+                {
+                    "started_at_ms": int(ev.started_at_ms),
+                    "ended_at_ms": int(ev.ended_at_ms),
+                    "contributing_event_ids": [
+                        str(eid) for eid in ev.contributing_event_ids
+                    ],
+                }
+                for ev in self._gaze_away_events
+            ],
+            "gaze_termination_fired": bool(self._gaze_termination_fired),
+            "liveness_spoof_run_length": int(self._liveness_spoof_run_length),
+            "liveness_window": [
+                {
+                    "is_real": bool(res.is_real),
+                    "lower": float(res.confidence.lower),
+                    "score": float(res.confidence.score),
+                    "upper": float(res.confidence.upper),
+                    "event_id": str(eid),
+                }
+                for res, eid in zip(
+                    self._liveness_window, self._liveness_event_ids_window
+                )
+            ],
+            "identity_mismatch_fired": bool(self._identity_mismatch_fired),
+            "identity_unavailable_fired": bool(
+                self._identity_unavailable_fired
+            ),
+            "identity_window": [
+                {
+                    "similarity": float(res.similarity),
+                    "lower": float(res.confidence.lower),
+                    "score": float(res.confidence.score),
+                    "upper": float(res.confidence.upper),
+                    "event_id": str(eid),
+                }
+                for res, eid in zip(
+                    self._identity_window, self._identity_event_ids_window
+                )
+            ],
+            **(
+                {"last_reinstate_id": self._last_reinstate_id}
+                if self._last_reinstate_id is not None
+                else {}
+            ),
+        }
+
+    def from_snapshot(self, snapshot: dict[str, Any]) -> None:
+        """Restore mutable aggregator state from a dict produced by
+        :meth:`to_snapshot` (or Postgres fallback reconstruction).
+
+        All numeric/bool/UUID fields are strictly validated so corrupt
+        entries (``NaN``, ``inf``, ``bool``-as-number, ``"false"`` strings,
+        or wrong types) never crash handshake or invert enforcement flags.
+        """
+        if not isinstance(snapshot, dict):
+            logger.warning("Ignoring non-dict aggregator snapshot.")
+            return
+
+        def _safe_float(raw: Any, default: float = 0.0) -> float:
+            if isinstance(raw, bool) or raw is None:
+                return default
+            try:
+                val = float(raw)
+            except (ValueError, TypeError):
+                return default
+            if not math.isfinite(val):
+                return default
+            return val
+
+        def _safe_int(raw: Any, default: int = 0) -> int:
+            if isinstance(raw, bool) or raw is None:
+                return default
+            if isinstance(raw, float) and not math.isfinite(raw):
+                return default
+            try:
+                return int(raw)
+            except (ValueError, TypeError):
+                return default
+
+        def _safe_bool(raw: Any, default: bool = False) -> bool:
+            if isinstance(raw, bool):
+                return raw
+            return default
+
+        def _parse_uuids(raw: Any) -> list[uuid.UUID]:
+            out: list[uuid.UUID] = []
+            if not isinstance(raw, list):
+                return out
+            for item in raw:
+                try:
+                    out.append(uuid.UUID(str(item)))
+                except (ValueError, TypeError):
+                    logger.warning(
+                        "Skipping malformed UUID %r in aggregator snapshot.",
+                        item,
+                    )
+            return out
+
+        def _clamp01(raw: Any, default: float = 0.0) -> float:
+            return max(0.0, min(1.0, _safe_float(raw, default)))
+
+        def _parse_interval(item: dict[str, Any], default: float = 0.0) -> ConfidenceInterval:
+            score = _clamp01(item.get("score"), default)
+            lower = min(score, _clamp01(item.get("lower"), score))
+            upper = max(score, _clamp01(item.get("upper"), score))
+            return ConfidenceInterval(lower=lower, score=score, upper=upper)
+
+        self._accumulated_score = max(
+            0.0, _safe_float(snapshot.get("accumulated_score"), 0.0)
+        )
+        self._consecutive_second_person_frames = max(
+            0, _safe_int(snapshot.get("consecutive_second_person_frames"), 0)
+        )
+        self._second_person_event_ids = _parse_uuids(
+            snapshot.get("second_person_event_ids", [])
+        )
+        self._second_person_fired = _safe_bool(
+            snapshot.get("second_person_fired"), False
+        )
+
+        raw_off_start = snapshot.get("gaze_off_start_ms")
+        if raw_off_start is None or isinstance(raw_off_start, bool):
+            self._gaze_off_start_ms = None
+        else:
+            parsed_off = _safe_int(raw_off_start, -1)
+            self._gaze_off_start_ms = parsed_off if parsed_off >= 0 else None
+        self._gaze_off_event_ids = _parse_uuids(
+            snapshot.get("gaze_off_event_ids", [])
+        )
+
+        gaze_events_list: list[GazeAwayEvent] = []
+        raw_gaze_events = snapshot.get("gaze_away_events", [])
+        if isinstance(raw_gaze_events, list):
+            for entry in raw_gaze_events:
+                if not isinstance(entry, dict):
+                    continue
+                if "started_at_ms" not in entry or "ended_at_ms" not in entry:
+                    continue
+                if isinstance(entry["started_at_ms"], bool) or isinstance(
+                    entry["ended_at_ms"], bool
+                ):
+                    continue
+                started = _safe_int(entry["started_at_ms"], -1)
+                ended = _safe_int(entry["ended_at_ms"], -1)
+                if started < 0 or ended < 0:
+                    logger.warning(
+                        "Skipping malformed gaze_away_event entry in snapshot: %r",
+                        entry,
+                    )
+                    continue
+                gaze_events_list.append(
+                    GazeAwayEvent(
+                        started_at_ms=started,
+                        ended_at_ms=ended,
+                        contributing_event_ids=tuple(
+                            _parse_uuids(
+                                entry.get("contributing_event_ids", [])
+                            )
+                        ),
+                    )
+                )
+        gaze_events_list.sort(key=lambda ev: (ev.ended_at_ms, ev.started_at_ms))
+        self._gaze_away_events = collections.deque(gaze_events_list)
+        self._gaze_termination_fired = _safe_bool(
+            snapshot.get("gaze_termination_fired"), False
+        )
+
+        self._liveness_spoof_run_length = max(
+            0, _safe_int(snapshot.get("liveness_spoof_run_length"), 0)
+        )
+        liveness_pairs: list[tuple[LivenessResult, uuid.UUID]] = []
+        raw_liveness = snapshot.get("liveness_window", [])
+        if isinstance(raw_liveness, list):
+            for entry in raw_liveness:
+                if not isinstance(entry, dict):
+                    continue
+                if "event_id" not in entry or not isinstance(
+                    entry.get("is_real"), bool
+                ):
+                    logger.warning(
+                        "Skipping malformed liveness_window entry in snapshot: %r",
+                        entry,
+                    )
+                    continue
+                try:
+                    eid = uuid.UUID(str(entry["event_id"]))
+                except (ValueError, TypeError):
+                    logger.warning(
+                        "Skipping malformed liveness_window event_id in snapshot: %r",
+                        entry,
+                    )
+                    continue
+                is_real = entry["is_real"]
+                interval = _parse_interval(
+                    entry, default=1.0 if is_real else 0.0
+                )
+                liveness_pairs.append(
+                    (
+                        LivenessResult(
+                            modality="face",
+                            event_type="real" if is_real else "spoof",
+                            confidence=interval,
+                            is_real=is_real,
+                        ),
+                        eid,
+                    )
+                )
+        liv_limit = max(0, int(self._policy.liveness_confirmation_frames))
+        if liv_limit and len(liveness_pairs) > liv_limit:
+            liveness_pairs = liveness_pairs[-liv_limit:]
+        self._liveness_window = collections.deque(p[0] for p in liveness_pairs)
+        self._liveness_event_ids_window = collections.deque(
+            p[1] for p in liveness_pairs
+        )
+
+        self._identity_mismatch_fired = _safe_bool(
+            snapshot.get("identity_mismatch_fired"), False
+        )
+        self._identity_unavailable_fired = _safe_bool(
+            snapshot.get("identity_unavailable_fired"), False
+        )
+        identity_pairs: list[tuple[IdentityMatchResult, uuid.UUID]] = []
+        raw_identity = snapshot.get("identity_window", [])
+        if isinstance(raw_identity, list):
+            for entry in raw_identity:
+                if not isinstance(entry, dict):
+                    continue
+                if "event_id" not in entry or "similarity" not in entry:
+                    continue
+                if isinstance(entry["similarity"], bool):
+                    continue
+                try:
+                    eid = uuid.UUID(str(entry["event_id"]))
+                except (ValueError, TypeError):
+                    logger.warning(
+                        "Skipping malformed identity_window event_id in snapshot: %r",
+                        entry,
+                    )
+                    continue
+                raw_sim = entry["similarity"]
+                try:
+                    sim_val = float(raw_sim)
+                except (ValueError, TypeError):
+                    continue
+                if not math.isfinite(sim_val):
+                    continue
+                similarity = max(0.0, min(1.0, sim_val))
+                interval = _parse_interval(entry, default=similarity)
+                identity_pairs.append(
+                    (
+                        IdentityMatchResult(
+                            modality="identity",
+                            event_type="match"
+                            if similarity >= self._policy.identity_similarity_threshold
+                            else "mismatch",
+                            confidence=interval,
+                            similarity=similarity,
+                        ),
+                        eid,
+                    )
+                )
+        id_limit = max(0, int(self._policy.identity_confirmation_frames))
+        if id_limit and len(identity_pairs) > id_limit:
+            identity_pairs = identity_pairs[-id_limit:]
+        self._identity_window = collections.deque(p[0] for p in identity_pairs)
+        self._identity_event_ids_window = collections.deque(
+            p[1] for p in identity_pairs
+        )
+
+        raw_reinstate_id = snapshot.get("last_reinstate_id")
+        self._last_reinstate_id = (
+            raw_reinstate_id
+            if isinstance(raw_reinstate_id, str) and raw_reinstate_id
+            else None
+        )
 
     # -----------------------------------------------------------------
     # Path 1: zero-tolerance (second person)
@@ -466,6 +800,10 @@ class SessionAggregator:
         rolling-window count against the warning and termination
         limits.
 
+        ``frame_timestamp_ms`` MUST be a UTC wall-clock epoch timestamp
+        in milliseconds (not ``time.monotonic()``) so rolling windows
+        remain consistent across reconnects to different pods.
+
         Returns zero, one, or two ``FlagDecision`` objects:
         - A ``MEDIUM`` flag at the warning limit.
         - A ``CRITICAL`` flag (with termination) at the termination
@@ -660,7 +998,7 @@ class SessionAggregator:
     def process_identity_check_unavailable(
         self,
         *,
-        telemetry_event_id: uuid.UUID,
+        telemetry_event_id: uuid.UUID | None = None,
     ) -> list[FlagDecision]:
         """Emit a mandatory-review flag for identity-check unavailability.
 
@@ -671,10 +1009,16 @@ class SessionAggregator:
         = unavailable`` but a proctor must review the session.
 
         This is a synthetic event — no inference result to aggregate.
-        Emits a single ``MEDIUM`` severity flag for mandatory review,
-        not auto-termination.
+        Emits a single ``MEDIUM`` severity flag once per session (guarded
+        by ``self._identity_unavailable_fired`` so reconnects do not
+        emit duplicate mandatory-review flags).
         """
-        # Always emit exactly one flag when called.
+        if self._identity_unavailable_fired:
+            return []
+        self._identity_unavailable_fired = True
+        contributing = (
+            (telemetry_event_id,) if telemetry_event_id is not None else ()
+        )
         return [
             FlagDecision(
                 rule_code=RULE_IDENTITY_CHECK_UNAVAILABLE,
@@ -687,7 +1031,7 @@ class SessionAggregator:
                         "override exists, mandatory review required"
                     ),
                 },
-                contributing_event_ids=(telemetry_event_id,),
+                contributing_event_ids=contributing,
             )
         ]
 

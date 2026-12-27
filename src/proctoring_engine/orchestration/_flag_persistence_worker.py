@@ -275,13 +275,17 @@ class FlagPersistenceWorker:
         return self._error_count
 
     def _run_loop(self) -> None:
-        while not self._stop_event.is_set():
+        while True:
             try:
                 # Block briefly to avoid busy-waiting when the queue
                 # is empty.  ``get(timeout=0.05)`` returns ``Empty``
-                # after 50 ms; we then check the stop event.
+                # after 50 ms; exit only once stop is requested AND the
+                # queue has been drained so flags produced before
+                # disconnect are never silently dropped.
                 item = self._dispatcher.flag_decisions.get(timeout=0.05)
             except queue.Empty:
+                if self._stop_event.is_set():
+                    break
                 continue
 
             try:

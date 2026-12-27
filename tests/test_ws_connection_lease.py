@@ -38,7 +38,7 @@ from proctoring_engine.websocket import (
 from proctoring_engine.websocket.routes import _WsRouterDeps
 
 
-NOW = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+NOW = datetime.now(timezone.utc)
 
 
 def _subprotocols_for(token: str) -> list[str]:
