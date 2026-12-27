@@ -44,6 +44,13 @@ from proctoring_engine.websocket.server import (
     SessionReadyPayload,
     TelemetryEventBuffer,
 )
+from proctoring_engine.websocket.lease import (
+    ConnectionLeaseStore,
+    DEFAULT_LEASE_KEY_PREFIX,
+    DEFAULT_LEASE_TTL_SECONDS,
+    InMemoryConnectionLeaseStore,
+    RedisConnectionLeaseStore,
+)
 from proctoring_engine.websocket.routes import (
     WS_CLOSE_AUTH_EXPIRED,
     WS_CLOSE_AUTH_FAILED,
@@ -52,6 +59,7 @@ from proctoring_engine.websocket.routes import (
     WS_CLOSE_IDENTITY_BACKEND_UNAVAILABLE,
     WS_CLOSE_NOT_LEARNER,
     WS_CLOSE_PROTOCOL_ERROR,
+    WS_CLOSE_SESSION_ALREADY_CONNECTED,
     WS_CLOSE_SESSION_INVALID,
     WS_CLOSE_SESSION_MISMATCH,
     build_ws_router,
@@ -87,6 +95,12 @@ __all__ = [
     "SessionReadyDeliver",
     "SessionReadyPayload",
     "TelemetryEventBuffer",
+    # Connection lease stores
+    "ConnectionLeaseStore",
+    "DEFAULT_LEASE_KEY_PREFIX",
+    "DEFAULT_LEASE_TTL_SECONDS",
+    "InMemoryConnectionLeaseStore",
+    "RedisConnectionLeaseStore",
     # Router + close codes
     "WS_CLOSE_AUTH_EXPIRED",
     "WS_CLOSE_AUTH_FAILED",
@@ -95,6 +109,7 @@ __all__ = [
     "WS_CLOSE_IDENTITY_BACKEND_UNAVAILABLE",
     "WS_CLOSE_NOT_LEARNER",
     "WS_CLOSE_PROTOCOL_ERROR",
+    "WS_CLOSE_SESSION_ALREADY_CONNECTED",
     "WS_CLOSE_SESSION_INVALID",
     "WS_CLOSE_SESSION_MISMATCH",
     "build_ws_router",

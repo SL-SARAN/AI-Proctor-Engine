@@ -505,3 +505,107 @@ def test_failed_launch_rolls_back_participant(
     assert participants == []
     sessions = db_session.execute(select(ExamSession)).scalars().all()
     assert sessions == []
+
+
+# --- Layer 2: student-level active exam lock ---------------------------
+
+
+@pytest.mark.parametrize(
+    "blocking_status",
+    [SessionStatus.ACTIVE, SessionStatus.REINSTATED],
+)
+def test_learner_launch_blocked_when_active_or_reinstated_session_exists(
+    db_session, settings, active_policy, blocking_status
+) -> None:
+    """A learner with an ACTIVE or REINSTATED session cannot launch a new
+    exam session (prevents abandoning a flagged session for a clean slate).
+    """
+    claims_a = _build_claims(settings, name="Original Name", resource_id="exam-1")
+    first = process_launch(db_session, claims_a, AppRole.LEARNER, settings=settings)
+    first.exam_session.status = blocking_status
+    db_session.commit()
+
+    # Re-launch for a different exam and updated name — must still be blocked.
+    claims_b = _build_claims(settings, name="Changed Name", resource_id="exam-2")
+    with pytest.raises(LtiLaunchError) as exc_info:
+        process_launch(db_session, claims_b, AppRole.LEARNER, settings=settings)
+    assert exc_info.value.code == LtiLaunchErrorCode.ACTIVE_SESSION_EXISTS
+    # Verify display_name was NOT mutated in memory even BEFORE rollback.
+    assert first.participant.display_name == "Original Name"
+    db_session.rollback()
+
+    sessions = db_session.execute(select(ExamSession)).scalars().all()
+    assert len(sessions) == 1
+    assert sessions[0].id == first.exam_session.id
+    participant = db_session.get(Participant, first.participant.id)
+    assert participant is not None
+    assert participant.display_name == "Original Name"
+
+
+@pytest.mark.parametrize(
+    "non_blocking_status",
+    [
+        SessionStatus.PENDING,
+        SessionStatus.TERMINATED,
+        SessionStatus.COMPLETED,
+        SessionStatus.UNDER_REVIEW,
+    ],
+)
+def test_learner_launch_allowed_when_prior_session_is_not_active(
+    db_session, settings, active_policy, non_blocking_status
+) -> None:
+    """Sessions in PENDING, TERMINATED, COMPLETED, or UNDER_REVIEW do not
+    block a learner from launching a new attempt.
+    """
+    claims_a = _build_claims(settings, resource_id="exam-1")
+    first = process_launch(db_session, claims_a, AppRole.LEARNER, settings=settings)
+    first.exam_session.status = non_blocking_status
+    db_session.commit()
+
+    claims_b = _build_claims(settings, resource_id="exam-1")
+    second = process_launch(db_session, claims_b, AppRole.LEARNER, settings=settings)
+    db_session.commit()
+
+    assert second.exam_session.id != first.exam_session.id
+
+
+def test_active_session_lock_does_not_block_other_students_or_admins(
+    db_session, settings, active_policy
+) -> None:
+    """An active session for student A does not block student B or an admin
+    launch from the same LMS user identity.
+    """
+    claims_a = _build_claims(settings, subject="student-a")
+    first = process_launch(db_session, claims_a, AppRole.LEARNER, settings=settings)
+    first.exam_session.status = SessionStatus.ACTIVE
+    db_session.commit()
+
+    # Different student launches fine.
+    claims_b = _build_claims(settings, subject="student-b")
+    other = process_launch(db_session, claims_b, AppRole.LEARNER, settings=settings)
+    db_session.commit()
+    assert other.exam_session.id != first.exam_session.id
+
+    # Same user launching with INSTRUCTOR, PROCTOR, or ADMIN role launches fine.
+    for role_uri, app_role in (
+        (INSTRUCTOR_URI, AppRole.INSTRUCTOR),
+        (
+            "http://purl.imsglobal.org/vocab/lis/v2/membership#ContentDeveloper",
+            AppRole.PROCTOR,
+        ),
+        (ADMIN_URI, AppRole.ADMIN),
+    ):
+        role_claims = _build_claims(
+            settings, subject="student-a", role_uri=role_uri
+        )
+        launched = process_launch(
+            db_session, role_claims, app_role, settings=settings
+        )
+        db_session.commit()
+        assert launched.exam_session.id != first.exam_session.id
+
+
+def test_lti_routes_maps_active_session_exists_to_409() -> None:
+    from proctoring_engine.lti.routes import _LAUNCH_ERROR_HTTP
+
+    assert _LAUNCH_ERROR_HTTP[LtiLaunchErrorCode.ACTIVE_SESSION_EXISTS.value] == 409

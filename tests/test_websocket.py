@@ -1313,6 +1313,14 @@ class TestWebSocketMessageDispatch:
         monkeypatch.setattr(FrameDispatcher, "start", lambda self: None)
         monkeypatch.setattr(FrameDispatcher, "stop", lambda self, timeout=5.0: None)
 
+        participant_2 = Participant(
+            lti_issuer="https://lms.example.edu",
+            lms_user_reference="student-2",
+            display_name="Student Two",
+        )
+        test_db.add(participant_2)
+        test_db.flush()
+
         s1 = ExamSession(
             participant_id=participant.id,
             policy_config_id=active_policy.id,
@@ -1325,7 +1333,7 @@ class TestWebSocketMessageDispatch:
             started_at=NOW,
         )
         s2 = ExamSession(
-            participant_id=participant.id,
+            participant_id=participant_2.id,
             policy_config_id=active_policy.id,
             lti_issuer="https://lms.example.edu",
             lti_context_id="course-1:exam-1",
@@ -1342,7 +1350,7 @@ class TestWebSocketMessageDispatch:
             participant.id, s1.id, AppRole.LEARNER, settings=settings, now=NOW
         )
         tok2 = issue_session_token(
-            participant.id, s2.id, AppRole.LEARNER, settings=settings, now=NOW
+            participant_2.id, s2.id, AppRole.LEARNER, settings=settings, now=NOW
         )
 
         with ws_client.websocket_connect("/ws", subprotocols=_subprotocols_for(tok1)) as ws1:

@@ -76,6 +76,7 @@ _LAUNCH_ERROR_HTTP = {
     "nonce_mismatch": status.HTTP_400_BAD_REQUEST,
     "audience_invalid": status.HTTP_400_BAD_REQUEST,
     "issuer_invalid": status.HTTP_400_BAD_REQUEST,
+    "active_session_exists": status.HTTP_409_CONFLICT,
     "discovery_error": status.HTTP_502_BAD_GATEWAY,
 }
 

@@ -306,6 +306,9 @@ def build_orchestration_router(deps: _OrchestrationDeps) -> APIRouter:
                 "evidence_seal_failed",
                 f"termination insert failed: {exc.orig}",
             ) from exc
+        except Exception:
+            db.rollback()
+            raise
         db.refresh(termination)
         return TerminateResponse(
             session_id=session.id,

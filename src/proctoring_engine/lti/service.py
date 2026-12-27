@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from proctoring_engine.lti.claims import (
@@ -62,6 +63,8 @@ class LtiLaunchErrorCode(str, enum.Enum):
 
     * ``policy_not_found`` — 400. The platform's LTI claim
       named a policy that does not exist (or is not active).
+    * ``active_session_exists`` — 409. The learner already has
+      an ``ACTIVE`` or ``REINSTATED`` exam session.
     * ``discovery_error`` — 502. The platform's OIDC discovery
       document could not be fetched (this surfaces from the
       route, not the service).
@@ -74,6 +77,7 @@ class LtiLaunchErrorCode(str, enum.Enum):
     """
 
     POLICY_NOT_FOUND = "policy_not_found"
+    ACTIVE_SESSION_EXISTS = "active_session_exists"
 
 
 class LtiLaunchError(Exception):
@@ -165,21 +169,63 @@ def process_launch(
     # 3. Upsert the participant on the natural key. The
     #    display_name is updated if the launch provides one —
     #    the LMS is the source of truth for the display name.
-    participant = db.execute(
-        select(Participant).where(
-            Participant.lti_issuer == claims.issuer,
-            Participant.lms_user_reference == claims.subject,
-        )
-    ).scalar_one_or_none()
+    #    For learner launches, lock the Participant row FOR UPDATE
+    #    so concurrent launches for the same student serialize
+    #    against the active-exam lock check in step 3a.
+    participant_stmt = select(Participant).where(
+        Participant.lti_issuer == claims.issuer,
+        Participant.lms_user_reference == claims.subject,
+    )
+    if role == AppRole.LEARNER:
+        participant_stmt = participant_stmt.with_for_update()
+    participant = db.execute(participant_stmt).scalar_one_or_none()
     if participant is None:
-        participant = Participant(
-            lti_issuer=claims.issuer,
-            lms_user_reference=claims.subject,
-            display_name=claims.name,
-        )
-        db.add(participant)
-        db.flush()  # populate participant.id before the session FK
-    elif claims.name and claims.name != participant.display_name:
+        # pysqlite implicitly commits the outer transaction on RELEASE
+        # SAVEPOINT unless the engine disables legacy transactional DDL.
+        # Only use a savepoint on dialects with proper nested transactions
+        # (e.g. PostgreSQL), where concurrent first-ever launches can race.
+        if db.get_bind().dialect.name == "sqlite":
+            participant = Participant(
+                lti_issuer=claims.issuer,
+                lms_user_reference=claims.subject,
+                display_name=claims.name,
+            )
+            db.add(participant)
+            db.flush()  # populate participant.id before the session FK
+        else:
+            try:
+                with db.begin_nested():
+                    participant = Participant(
+                        lti_issuer=claims.issuer,
+                        lms_user_reference=claims.subject,
+                        display_name=claims.name,
+                    )
+                    db.add(participant)
+                    db.flush()  # populate participant.id before the session FK
+            except IntegrityError:
+                # Concurrent first-ever launch inserted this natural key first.
+                participant = db.execute(participant_stmt).scalar_one()
+
+    # 3a. Layer 2 active-exam lock: block a learner from launching a
+    #     new exam session while they already have an ACTIVE or
+    #     REINSTATED session.  Checked BEFORE mutating display_name so
+    #     rejected calls never dirty the ORM object.
+    if role == AppRole.LEARNER:
+        existing_active = db.execute(
+            select(ExamSession.id).where(
+                ExamSession.participant_id == participant.id,
+                ExamSession.status.in_(
+                    [SessionStatus.ACTIVE, SessionStatus.REINSTATED]
+                ),
+            ).limit(1)
+        ).scalar_one_or_none()
+        if existing_active is not None:
+            raise LtiLaunchError(
+                LtiLaunchErrorCode.ACTIVE_SESSION_EXISTS,
+                "participant already has an active exam session",
+            )
+
+    if claims.name and claims.name != participant.display_name:
         participant.display_name = claims.name
 
     # 4. Create the exam session. ``consent_recorded_at`` and

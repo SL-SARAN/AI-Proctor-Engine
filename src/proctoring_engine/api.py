@@ -62,6 +62,10 @@ from proctoring_engine.orchestration import (
 )
 from proctoring_engine.orchestration._routes import _OrchestrationDeps
 from proctoring_engine.websocket import (
+    ConnectionLeaseStore,
+    DEFAULT_LEASE_TTL_SECONDS,
+    InMemoryConnectionLeaseStore,
+    RedisConnectionLeaseStore,
     TelemetryEventBuffer,
     build_ws_router,
 )
@@ -155,6 +159,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
 
     http_client: httpx.AsyncClient | None = None
+    redis_client: object | None = None
 
     # ---- Database session factory --------------------------------------
     # Install the production SessionLocal factory unless a caller/test
@@ -173,6 +178,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             exc,
         )
     else:
+        lease_store: ConnectionLeaseStore
         if settings.state_store_backend == "redis":
             # Lazy-import redis so the dependency isn't required when
             # running on the in-memory backend (the dev default).
@@ -191,13 +197,20 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 client=redis_client,
                 ttl_seconds=settings.state_store_ttl_seconds,
             )
+            lease_store = RedisConnectionLeaseStore(
+                client=redis_client,
+                ttl_seconds=DEFAULT_LEASE_TTL_SECONDS,
+            )
             logger.info(
-                "LaunchStateStore wired to Redis at %s",
+                "LaunchStateStore and ConnectionLeaseStore wired to Redis at %s",
                 settings.redis_url,
             )
         else:
             state_store = InMemoryLaunchStateStore(
                 ttl_seconds=settings.state_store_ttl_seconds
+            )
+            lease_store = InMemoryConnectionLeaseStore(
+                ttl_seconds=DEFAULT_LEASE_TTL_SECONDS
             )
         jwks_cache = JwksCache()
         discovery_cache = OidcDiscoveryCache()
@@ -225,6 +238,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             settings=settings,
             get_db=_db_session_factory,
             event_buffer=event_buffer,
+            lease_store=lease_store,
         )
         app.include_router(build_ws_router(ws_deps))
 
@@ -318,6 +332,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     finally:
         if http_client is not None:
             await http_client.aclose()
+        if redis_client is not None:
+            await redis_client.aclose()  # type: ignore[attr-defined]
 
 
 app = FastAPI(

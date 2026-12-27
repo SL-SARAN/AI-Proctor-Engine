@@ -539,48 +539,49 @@ def record_proctor_review(
         decision=decision_value,  # ORM validates via enum_value coercion
         notes=notes,
     )
-    db.add(review)
-    db.flush()  # populate review.id; not committed yet
+    try:
+        db.add(review)
+        db.flush()  # populate review.id; not committed yet
 
-    with db.no_autoflush:
-        session = db.execute(
-            select(ExamSession)
-            .where(ExamSession.id == flag.exam_session_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        ).scalar_one_or_none()
-    if session is None:
-        # FK is ON DELETE CASCADE for Flag → ExamSession, so this
-        # branch is unreachable in normal operation.  Defensive.
+        with db.no_autoflush:
+            session = db.execute(
+                select(ExamSession)
+                .where(ExamSession.id == flag.exam_session_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+        if session is None:
+            # FK is ON DELETE CASCADE for Flag → ExamSession, so this
+            # branch is unreachable in normal operation.  Defensive.
+            raise FlagNotFoundError(
+                f"session {flag.exam_session_id!s} does not exist"
+            )
+
+        new_status = session.status
+        if decision_value == "upheld" and session.status in (
+            SessionStatus.TERMINATED,
+            SessionStatus.COMPLETED,
+        ):
+            try:
+                apply_transition(
+                    session, SessionStatus.UNDER_REVIEW, db=db, commit=False
+                )
+            except InvalidSessionTransition as exc:
+                raise ReviewTransitionError(str(exc)) from exc
+            new_status = session.status
+        elif decision_value == "overturned" and session.status == SessionStatus.TERMINATED:
+            try:
+                apply_transition(
+                    session, SessionStatus.REINSTATED, db=db, commit=False
+                )
+            except InvalidSessionTransition as exc:
+                raise ReviewTransitionError(str(exc)) from exc
+            new_status = session.status
+
+        db.commit()
+    except Exception:
         db.rollback()
-        raise FlagNotFoundError(
-            f"session {flag.exam_session_id!s} does not exist"
-        )
-
-    new_status = session.status
-    if decision_value == "upheld" and session.status in (
-        SessionStatus.TERMINATED,
-        SessionStatus.COMPLETED,
-    ):
-        try:
-            apply_transition(
-                session, SessionStatus.UNDER_REVIEW, db=db, commit=False
-            )
-        except InvalidSessionTransition as exc:
-            db.rollback()
-            raise ReviewTransitionError(str(exc)) from exc
-        new_status = session.status
-    elif decision_value == "overturned" and session.status == SessionStatus.TERMINATED:
-        try:
-            apply_transition(
-                session, SessionStatus.REINSTATED, db=db, commit=False
-            )
-        except InvalidSessionTransition as exc:
-            db.rollback()
-            raise ReviewTransitionError(str(exc)) from exc
-        new_status = session.status
-
-    db.commit()
+        raise
     db.refresh(review)
     return ReviewResult(review=review, session_status=new_status)
 

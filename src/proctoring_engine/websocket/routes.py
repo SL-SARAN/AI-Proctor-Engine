@@ -32,9 +32,11 @@ LTI 1.3 launch.
 
 **Heartbeat:**
 
-A server-initiated WebSocket ping every ``heartbeat_interval_seconds``
-(default 15 s).  No pong within ``heartbeat_timeout_seconds`` (default
-30 s) closes the connection with :data:`WS_CLOSE_HEARTBEAT_TIMEOUT`
+A server-initiated application-level ping every
+``heartbeat_interval_seconds`` (default 5 s).  Client ``{"type": "pong"}``
+messages update ``last_pong_at`` and renew the session connection lease.
+If no pong is received within ``heartbeat_timeout_seconds`` (default
+15 s), the connection is closed with :data:`WS_CLOSE_HEARTBEAT_TIMEOUT`
 (``4007``).  (The original design doc's ``connection_lost`` MEDIUM flag
 is not implemented.)
 
@@ -52,6 +54,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+import time
 import uuid as _uuid
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -75,6 +79,10 @@ from proctoring_engine.websocket.client import (
     EnvelopeValidationError,
     KillSwitchAcknowledge,
     parse_client_message,
+)
+from proctoring_engine.websocket.lease import (
+    ConnectionLeaseStore,
+    InMemoryConnectionLeaseStore,
 )
 from proctoring_engine.websocket.server import (
     DeliveryService,
@@ -118,6 +126,9 @@ WS_CLOSE_IDENTITY_BACKEND_UNAVAILABLE = 4008
 WS_CLOSE_CONSENT_REQUIRED = 4009
 """Consent has not been recorded for this session."""
 
+WS_CLOSE_SESSION_ALREADY_CONNECTED = 4010
+"""Another active WebSocket already holds the lease for this session."""
+
 
 # ---------------------------------------------------------------------------
 # Router dependencies (test-injectable)
@@ -134,9 +145,10 @@ class _WsRouterDeps:
     settings: LtiSettings
     get_db: Callable[[], Session]
     event_buffer: TelemetryEventBuffer
-    heartbeat_interval_seconds: float = 15.0
-    heartbeat_timeout_seconds: float = 30.0
+    heartbeat_interval_seconds: float = 5.0
+    heartbeat_timeout_seconds: float = 15.0
     kill_switch_close_grace_seconds: float = 5.0
+    lease_store: ConnectionLeaseStore | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -173,22 +185,51 @@ def _lookup_session(
     )
 
 
-def _activate_session(db: Session, exam_session: ExamSession) -> bool:
+def _activate_session(db: Session, exam_session: ExamSession) -> tuple[bool, str | None]:
     """Transition a PENDING session to ACTIVE on first WebSocket connect.
 
-    Uses ``SELECT status FROM exam_sessions WHERE id = :id FOR UPDATE``
-    inside ``db.no_autoflush`` (via :func:`apply_transition`) so
-    concurrent handshakes cannot race past a non-PENDING transition.
+    Locks the owning ``Participant`` row ``FOR UPDATE`` first (matching
+    ``process_launch`` lock order to avoid deadlocks) and verifies that no
+    *other* session for the same participant is already ``ACTIVE`` or
+    ``REINSTATED``.  This closes the two-PENDING-sessions bypass where a
+    student pre-launches two exams before connecting to either WebSocket.
 
-    Returns ``True`` if the session remains connectable, ``False`` if a
-    concurrent request moved it to a non-connectable status.
+    Returns ``(ok, error_kind)`` where ``error_kind`` is:
+    * ``None`` when the session is connectable and ready.
+    * ``"other_active"`` when another session for this participant is
+      already ``ACTIVE`` or ``REINSTATED``.
+    * ``"invalid"`` when the session moved to a non-connectable status.
     """
+    from sqlalchemy import select as _select
+    from proctoring_engine.models import Participant as _Participant
     from proctoring_engine.orchestration._state_machine import (
         InvalidSessionTransition,
         apply_transition,
     )
 
     if exam_session.status == SessionStatus.PENDING:
+        # Lock Participant first (same order as process_launch) so
+        # concurrent launches and activations serialize cleanly.
+        with db.no_autoflush:
+            db.execute(
+                _select(_Participant.id)
+                .where(_Participant.id == exam_session.participant_id)
+                .with_for_update()
+            ).scalar_one_or_none()
+            other_active = db.execute(
+                _select(ExamSession.id)
+                .where(
+                    ExamSession.participant_id == exam_session.participant_id,
+                    ExamSession.id != exam_session.id,
+                    ExamSession.status.in_(
+                        [SessionStatus.ACTIVE, SessionStatus.REINSTATED]
+                    ),
+                )
+                .limit(1)
+            ).scalar_one_or_none()
+        if other_active is not None:
+            db.rollback()
+            return False, "other_active"
         try:
             apply_transition(exam_session, SessionStatus.ACTIVE, db=db)
         except InvalidSessionTransition:
@@ -196,8 +237,12 @@ def _activate_session(db: Session, exam_session: ExamSession) -> bool:
             # (e.g. another handshake activated it or an admin terminated it).
             db.rollback()
             db.refresh(exam_session)
-            return exam_session.status in _CONNECTABLE_STATUSES
-    return exam_session.status in _CONNECTABLE_STATUSES
+            if exam_session.status in _CONNECTABLE_STATUSES:
+                return True, None
+            return False, "invalid"
+    if exam_session.status in _CONNECTABLE_STATUSES:
+        return True, None
+    return False, "invalid"
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +318,16 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
     """
 
     router = APIRouter(tags=["websocket"])
+    ttl_seconds = (
+        deps.heartbeat_timeout_seconds + deps.heartbeat_interval_seconds + 5.0
+    )
+    lease_store: ConnectionLeaseStore = (
+        deps.lease_store
+        if deps.lease_store is not None
+        else InMemoryConnectionLeaseStore(
+            ttl_seconds=max(1, math.ceil(ttl_seconds))
+        )
+    )
 
     @router.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket) -> None:
@@ -343,324 +398,402 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
             return
 
         # ------------------------------------------------------------------
-        # 3. Verify the session exists, is connectable, and check identity
+        # 3. Pre-check session exists and consent is recorded, then release
+        #    the DB connection BEFORE awaiting the Redis/lease network call
+        #    so no pooled connection sits idle-in-transaction during I/O.
         # ------------------------------------------------------------------
         db = deps.get_db()
-        identity_backend_unavailable = False  # Signal to dispatcher
         try:
             exam_session = _lookup_session(db, claims.session_id)
             if exam_session is None:
-                await websocket.close(
-                    code=WS_CLOSE_SESSION_INVALID,
-                    reason="Session not found or in terminal state.",
-                )
-                return
-
-            if exam_session.consent_recorded_at is None:
-                await websocket.close(
-                    code=WS_CLOSE_CONSENT_REQUIRED,
-                    reason="Consent has not been recorded for this session.",
-                )
-                return
-
-            # --------------------------------------------------------------
-            # 4. Attempt identity backend construction after validation
-            # --------------------------------------------------------------
-            from proctoring_engine.inference.identity_match import (
-                FaceRecognitionBackend,
-            )
-            from proctoring_engine.models import (
-                IdentityVerificationStatus,
-                IdentityVerificationOverrideRequest,
-                OverrideRequestStatus,
-            )
-            from sqlalchemy import select
-
-            identity_backend_available = False
-            valid_override_exists = False
-
-            try:
-                # Attempt to construct the identity backend
-                FaceRecognitionBackend()
-                identity_backend_available = True
-            except ImportError:
-                # face_recognition library not available
-                identity_backend_available = False
-                # Check for valid approved override
-                stmt = select(IdentityVerificationOverrideRequest).where(
-                    IdentityVerificationOverrideRequest.exam_session_id == exam_session.id,
-                    IdentityVerificationOverrideRequest.status == OverrideRequestStatus.APPROVED,
-                    IdentityVerificationOverrideRequest.valid_from <= func.now(),
-                    IdentityVerificationOverrideRequest.valid_until >= func.now(),
-                )
-                override_result = db.execute(stmt).scalar_one_or_none()
-                valid_override_exists = override_result is not None
-
-            # Handle the three cases based on identity backend availability and override status
-            if identity_backend_available:
-                # Case 1: Backend available - proceed normally
-                if not _activate_session(db, exam_session):
-                    await websocket.close(
-                        code=WS_CLOSE_SESSION_INVALID,
-                        reason="Session not found or in terminal state.",
-                    )
-                    return
-                # Note: identity_verification_status will be set to PENDING_CHECK by default
-                # and updated to VERIFIED/FAILED_TO_MATCH by the aggregator later
-            elif valid_override_exists:
-                # Case 2: Backend unavailable but valid override exists.
-                # Activate FIRST so a concurrent PENDING -> ACTIVE rollback
-                # cannot wipe identity_verification_status, then persist
-                # UNAVAILABLE unconditionally (covers ACTIVE/REINSTATED too).
-                if not _activate_session(db, exam_session):
-                    await websocket.close(
-                        code=WS_CLOSE_SESSION_INVALID,
-                        reason="Session not found or in terminal state.",
-                    )
-                    return
-                exam_session.identity_verification_status = (
-                    IdentityVerificationStatus.UNAVAILABLE
-                )
-                db.commit()
-                # Signal to the dispatcher that identity backend is unavailable
-                # so it emits the mandatory-review flag
-                identity_backend_unavailable = True
+                close_code = WS_CLOSE_SESSION_INVALID
+                close_reason = "Session not found or in terminal state."
+            elif exam_session.consent_recorded_at is None:
+                close_code = WS_CLOSE_CONSENT_REQUIRED
+                close_reason = "Consent has not been recorded for this session."
             else:
-                # Case 3: Backend unavailable and no valid override
-                # Transition session to TERMINATED atomically under row lock.
-                from proctoring_engine.models import TerminationRecord
-                from proctoring_engine.orchestration._state_machine import (
-                    InvalidSessionTransition,
-                    apply_transition,
-                )
-
-                try:
-                    apply_transition(
-                        exam_session,
-                        SessionStatus.TERMINATED,
-                        db=db,
-                        commit=False,
-                    )
-                except InvalidSessionTransition:
-                    # A concurrent handshake or admin action already moved
-                    # the session to a terminal state; still close 4008.
-                    db.rollback()
-                else:
-                    termination_record = TerminationRecord(
-                        exam_session_id=exam_session.id,
-                        triggering_flag_id=None,  # No flag triggered this termination
-                        reason="identity_backend_unavailable_no_override",
-                        client_delivery_status=DeliveryStatus.SENT,  # We're about to send the close
-                        lms_delivery_status=DeliveryStatus.SENT,
-                    )
-                    db.add(termination_record)
-                    db.commit()
-
-                # Structured observability log line at WARNING level.
-                logger.warning(
-                    "termination.session_blocked session_id=%s reason=%s "
-                    "detail=%s",
-                    str(exam_session.id),
-                    "identity_backend_unavailable_no_override",
-                    "identity backend could not be constructed and no "
-                    "IdentityVerificationOverrideRequest covers this session",
-                )
-
-                # Close WebSocket with specific close code
-                await websocket.close(
-                    code=WS_CLOSE_IDENTITY_BACKEND_UNAVAILABLE,
-                    reason="Identity backend unavailable and no valid override exists.",
-                )
-                return
-
-            # Copy scalar fields before closing the handshake DB session so we
-            # don't hold a pooled connection open for the entire exam or hit
-            # DetachedInstanceError later.
-            session_id_uuid = exam_session.id
-            session_status_value = exam_session.status.value
-            participant_id = exam_session.participant_id
-            exam_reference = exam_session.exam_reference
-            policy_config_id = exam_session.policy_config_id
+                close_code = None
+                close_reason = ""
         finally:
             db.close()
 
-        delivery = DeliveryService(
-            ack_grace_seconds=deps.heartbeat_timeout_seconds,
-        )
+        if close_code is not None:
+            await websocket.close(code=close_code, reason=close_reason)
+            return
 
-        # ------------------------------------------------------------------
-        # 3a. Spin up the dispatcher + persistence worker
-        # ------------------------------------------------------------------
-        # The FrameDispatcher is per-session.  It runs in its own thread,
-        # draining the shared TelemetryEventBuffer, invoking the
-        # inference runners, and pushing FlagDecision objects to the
-        # FlagPersistenceWorker.  The persistence worker then writes
-        # the Flag + TelemetryEvent rows to Postgres and fires the
-        # kill-switch callback if a CRITICAL flag with
-        # triggered_termination=True was raised.
-        from proctoring_engine.fusion.aggregator import (
-            PolicySnapshot,
-            SessionContext,
-        )
-        from proctoring_engine.orchestration._flag_persistence_worker import (
-            FlagPersistenceWorker,
-        )
-        from proctoring_engine.orchestration._frame_dispatcher import (
-            FrameDispatcher,
-            FrameDispatcherConfig,
-        )
+        # Layer 1: acquire single-connection session lease before opening
+        # the activation transaction, mutating DB state, or starting threads.
+        conn_id = str(_uuid.uuid4())
+        acquired = await lease_store.acquire(claims.session_id, conn_id)
+        if not acquired:
+            logger.warning(
+                "Rejecting duplicate WebSocket connection for session %s.",
+                claims.session_id,
+            )
+            await websocket.close(
+                code=WS_CLOSE_SESSION_ALREADY_CONNECTED,
+                reason="Session already has an active WebSocket connection.",
+            )
+            return
 
-        policy_snapshot = PolicySnapshot(
-            terminate_on_second_face=True,
-            second_face_confirmation_frames=3,
-            gaze_min_duration_ms=800,
-            gaze_window_seconds=300,
-            gaze_warning_limit=3,
-            gaze_termination_limit=8,
-            medium_score_termination_threshold=10.0,
-            medium_score_action="auto_terminate",
-            liveness_check_enabled=False,
-            liveness_check_action=None,
-            liveness_score_threshold=0.5,
-            liveness_confirmation_frames=3,
-            identity_similarity_threshold=0.6,
-            identity_confirmation_frames=3,
-            audio_noise_floor_dbfs=-30.0,
-            audio_speech_ratio_threshold=0.3,
-        )
-        context = SessionContext(
-            exam_session_id=_uuid.UUID(claims.session_id),
-            participant_id=participant_id,
-            exam_reference=exam_reference,
-            policy_config_id=policy_config_id,
-        )
-        dispatcher_config = FrameDispatcherConfig(
-            policy_snapshot=policy_snapshot,
-            context=context,
-            identity_backend_unavailable=identity_backend_unavailable,
-        )
-        # Per-connection buffer so concurrent exam sessions never steal or
-        # cross-contaminate each other's buffered telemetry events.
-        session_buffer = TelemetryEventBuffer(maxlen=deps.event_buffer.maxlen)
-        dispatcher = FrameDispatcher(
-            config=dispatcher_config,
-            event_buffer=session_buffer,
-        )
-
-        # The kill-switch callback runs on the persistence-worker
-        # thread; it must hand the kill-switch back to the asyncio
-        # loop without awaiting (no event loop on that thread).
-        # ``loop.call_soon_threadsafe`` enqueues the delivery on the
-        # asyncio loop running the WS handler.  ``_kill_switch_queue``
-        # is drained by the ``_kill_switch_drain_loop`` task.
-        import asyncio as _asyncio
-
-        loop = _asyncio.get_running_loop()
-        kill_switch_queue: _asyncio.Queue = _asyncio.Queue()
-
-        def _on_kill_switch(flag_id: str, reason: str) -> None:
+        lease_held = True
+        try:
+            db = deps.get_db()
+            identity_backend_unavailable = False  # Signal to dispatcher
             try:
-                loop.call_soon_threadsafe(
-                    kill_switch_queue.put_nowait, (flag_id, reason)
+                exam_session = _lookup_session(db, claims.session_id)
+                if exam_session is None:
+                    await websocket.close(
+                        code=WS_CLOSE_SESSION_INVALID,
+                        reason="Session not found or in terminal state.",
+                    )
+                    return
+
+                if exam_session.consent_recorded_at is None:
+                    await websocket.close(
+                        code=WS_CLOSE_CONSENT_REQUIRED,
+                        reason="Consent has not been recorded for this session.",
+                    )
+                    return
+
+                # ----------------------------------------------------------
+                # 4. Attempt identity backend construction after validation
+                # ----------------------------------------------------------
+                from proctoring_engine.inference.identity_match import (
+                    FaceRecognitionBackend,
+                )
+                from proctoring_engine.models import (
+                    IdentityVerificationStatus,
+                    IdentityVerificationOverrideRequest,
+                    OverrideRequestStatus,
+                )
+                from sqlalchemy import select
+
+                identity_backend_available = False
+                valid_override_exists = False
+
+                try:
+                    # Attempt to construct the identity backend
+                    FaceRecognitionBackend()
+                    identity_backend_available = True
+                except ImportError:
+                    # face_recognition library not available
+                    identity_backend_available = False
+                    # Check for valid approved override
+                    stmt = select(IdentityVerificationOverrideRequest).where(
+                        IdentityVerificationOverrideRequest.exam_session_id == exam_session.id,
+                        IdentityVerificationOverrideRequest.status == OverrideRequestStatus.APPROVED,
+                        IdentityVerificationOverrideRequest.valid_from <= func.now(),
+                        IdentityVerificationOverrideRequest.valid_until >= func.now(),
+                    )
+                    override_result = db.execute(stmt).scalar_one_or_none()
+                    valid_override_exists = override_result is not None
+
+                # Handle the three cases based on identity backend availability and override status
+                if identity_backend_available:
+                    # Case 1: Backend available - proceed normally
+                    activated, err_kind = _activate_session(db, exam_session)
+                    if not activated:
+                        if err_kind == "other_active":
+                            await websocket.close(
+                                code=WS_CLOSE_SESSION_ALREADY_CONNECTED,
+                                reason="Participant already has another active exam session.",
+                            )
+                        else:
+                            await websocket.close(
+                                code=WS_CLOSE_SESSION_INVALID,
+                                reason="Session not found or in terminal state.",
+                            )
+                        return
+                    # Note: identity_verification_status will be set to PENDING_CHECK by default
+                    # and updated to VERIFIED/FAILED_TO_MATCH by the aggregator later
+                elif valid_override_exists:
+                    # Case 2: Backend unavailable but valid override exists.
+                    # Activate FIRST so a concurrent PENDING -> ACTIVE rollback
+                    # cannot wipe identity_verification_status, then persist
+                    # UNAVAILABLE unconditionally (covers ACTIVE/REINSTATED too).
+                    activated, err_kind = _activate_session(db, exam_session)
+                    if not activated:
+                        if err_kind == "other_active":
+                            await websocket.close(
+                                code=WS_CLOSE_SESSION_ALREADY_CONNECTED,
+                                reason="Participant already has another active exam session.",
+                            )
+                        else:
+                            await websocket.close(
+                                code=WS_CLOSE_SESSION_INVALID,
+                                reason="Session not found or in terminal state.",
+                            )
+                        return
+                    exam_session.identity_verification_status = (
+                        IdentityVerificationStatus.UNAVAILABLE
+                    )
+                    db.commit()
+                    # Signal to the dispatcher that identity backend is unavailable
+                    # so it emits the mandatory-review flag
+                    identity_backend_unavailable = True
+                else:
+                    # Case 3: Backend unavailable and no valid override
+                    # Transition session to TERMINATED atomically under row lock.
+                    from proctoring_engine.models import TerminationRecord
+                    from proctoring_engine.orchestration._state_machine import (
+                        InvalidSessionTransition,
+                        apply_transition,
+                    )
+
+                    try:
+                        apply_transition(
+                            exam_session,
+                            SessionStatus.TERMINATED,
+                            db=db,
+                            commit=False,
+                        )
+                    except InvalidSessionTransition:
+                        # A concurrent handshake or admin action already moved
+                        # the session to a terminal state; still close 4008.
+                        db.rollback()
+                    else:
+                        termination_record = TerminationRecord(
+                            exam_session_id=exam_session.id,
+                            triggering_flag_id=None,  # No flag triggered this termination
+                            reason="identity_backend_unavailable_no_override",
+                            client_delivery_status=DeliveryStatus.SENT,  # We're about to send the close
+                            lms_delivery_status=DeliveryStatus.SENT,
+                        )
+                        db.add(termination_record)
+                        db.commit()
+
+                    # Structured observability log line at WARNING level.
+                    logger.warning(
+                        "termination.session_blocked session_id=%s reason=%s "
+                        "detail=%s",
+                        str(exam_session.id),
+                        "identity_backend_unavailable_no_override",
+                        "identity backend could not be constructed and no "
+                        "IdentityVerificationOverrideRequest covers this session",
+                    )
+
+                    # Close WebSocket with specific close code
+                    await websocket.close(
+                        code=WS_CLOSE_IDENTITY_BACKEND_UNAVAILABLE,
+                        reason="Identity backend unavailable and no valid override exists.",
+                    )
+                    return
+
+                # Copy scalar fields before closing the handshake DB session so we
+                # don't hold a pooled connection open for the entire exam or hit
+                # DetachedInstanceError later.
+                session_id_uuid = exam_session.id
+                session_status_value = exam_session.status.value
+                participant_id = exam_session.participant_id
+                exam_reference = exam_session.exam_reference
+                policy_config_id = exam_session.policy_config_id
+            finally:
+                db.close()
+
+            delivery = DeliveryService(
+                ack_grace_seconds=deps.heartbeat_timeout_seconds,
+            )
+
+            # --------------------------------------------------------------
+            # 3a. Spin up the dispatcher + persistence worker
+            # --------------------------------------------------------------
+            # The FrameDispatcher is per-session.  It runs in its own thread,
+            # draining the shared TelemetryEventBuffer, invoking the
+            # inference runners, and pushing FlagDecision objects to the
+            # FlagPersistenceWorker.  The persistence worker then writes
+            # the Flag + TelemetryEvent rows to Postgres and fires the
+            # kill-switch callback if a CRITICAL flag with
+            # triggered_termination=True was raised.
+            from proctoring_engine.fusion.aggregator import (
+                PolicySnapshot,
+                SessionContext,
+            )
+            from proctoring_engine.orchestration._flag_persistence_worker import (
+                FlagPersistenceWorker,
+            )
+            from proctoring_engine.orchestration._frame_dispatcher import (
+                FrameDispatcher,
+                FrameDispatcherConfig,
+            )
+
+            policy_snapshot = PolicySnapshot(
+                terminate_on_second_face=True,
+                second_face_confirmation_frames=3,
+                gaze_min_duration_ms=800,
+                gaze_window_seconds=300,
+                gaze_warning_limit=3,
+                gaze_termination_limit=8,
+                medium_score_termination_threshold=10.0,
+                medium_score_action="auto_terminate",
+                liveness_check_enabled=False,
+                liveness_check_action=None,
+                liveness_score_threshold=0.5,
+                liveness_confirmation_frames=3,
+                identity_similarity_threshold=0.6,
+                identity_confirmation_frames=3,
+                audio_noise_floor_dbfs=-30.0,
+                audio_speech_ratio_threshold=0.3,
+            )
+            context = SessionContext(
+                exam_session_id=_uuid.UUID(claims.session_id),
+                participant_id=participant_id,
+                exam_reference=exam_reference,
+                policy_config_id=policy_config_id,
+            )
+            dispatcher_config = FrameDispatcherConfig(
+                policy_snapshot=policy_snapshot,
+                context=context,
+                identity_backend_unavailable=identity_backend_unavailable,
+            )
+            # Per-connection buffer so concurrent exam sessions never steal or
+            # cross-contaminate each other's buffered telemetry events.
+            session_buffer = TelemetryEventBuffer(maxlen=deps.event_buffer.maxlen)
+            dispatcher = FrameDispatcher(
+                config=dispatcher_config,
+                event_buffer=session_buffer,
+            )
+
+            # The kill-switch callback runs on the persistence-worker
+            # thread; it must hand the kill-switch back to the asyncio
+            # loop without awaiting (no event loop on that thread).
+            # ``loop.call_soon_threadsafe`` enqueues the delivery on the
+            # asyncio loop running the WS handler.  ``_kill_switch_queue``
+            # is drained by the ``_kill_switch_drain_loop`` task.
+            import asyncio as _asyncio
+
+            loop = _asyncio.get_running_loop()
+            kill_switch_queue: _asyncio.Queue = _asyncio.Queue()
+
+            def _on_kill_switch(flag_id: str, reason: str) -> None:
+                try:
+                    loop.call_soon_threadsafe(
+                        kill_switch_queue.put_nowait, (flag_id, reason)
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to enqueue kill-switch for flag %s.", flag_id
+                    )
+
+            persistence_worker = FlagPersistenceWorker(
+                dispatcher=dispatcher,
+                get_db=deps.get_db,
+                on_kill_switch=_on_kill_switch,
+            )
+
+            dispatcher.start()
+            persistence_worker.start()
+
+            heartbeat_state: dict[str, float] = {
+                "last_pong_at": time.monotonic(),
+            }
+
+            # Start the heartbeat task.
+            heartbeat_task = asyncio.create_task(
+                _heartbeat_loop(
+                    websocket,
+                    interval=deps.heartbeat_interval_seconds,
+                    timeout=deps.heartbeat_timeout_seconds,
+                    heartbeat_state=heartbeat_state,
+                )
+            )
+
+            # Spawn the kill-switch drain task.  It reads from
+            # ``kill_switch_queue`` (populated by the persistence worker
+            # via ``call_soon_threadsafe``) and sends the kill-switch
+            # message over the WS using the existing ``DeliveryService``
+            # for ``flag_id`` tracking.
+            kill_switch_state: dict[str, Any] = {
+                "sent": False,
+                "grace_task": None,
+                "closed": False,
+                "sent_recorded": asyncio.Event(),
+                "delivery_lock": asyncio.Lock(),
+            }
+
+            kill_switch_drain_task = _start_kill_switch_drain(
+                websocket=websocket,
+                delivery=delivery,
+                kill_switch_queue=kill_switch_queue,
+                kill_switch_state=kill_switch_state,
+                close_grace_seconds=deps.kill_switch_close_grace_seconds,
+                get_db=deps.get_db,
+            )
+
+            try:
+                # Refresh lease right after startup/activation so handshake
+                # latency does not consume the first heartbeat window.
+                if not await lease_store.renew(claims.session_id, conn_id):
+                    await websocket.close(
+                        code=WS_CLOSE_HEARTBEAT_TIMEOUT,
+                        reason="Connection lease expired.",
+                    )
+                    return
+                heartbeat_state["last_pong_at"] = time.monotonic()
+                ready_msg = SessionReadyDeliver(
+                    payload=SessionReadyPayload(
+                        session_id=str(session_id_uuid),
+                        status=session_status_value,
+                    )
+                )
+                await websocket.send_json(ready_msg.to_json_dict())
+                await _message_loop(
+                    websocket=websocket,
+                    claims=claims,
+                    delivery=delivery,
+                    event_buffer=session_buffer,
+                    kill_switch_state=kill_switch_state,
+                    get_db=deps.get_db,
+                    lease_store=lease_store,
+                    conn_id=conn_id,
+                    heartbeat_state=heartbeat_state,
+                )
+            except WebSocketDisconnect:
+                logger.info(
+                    "WebSocket disconnected for session %s.", claims.session_id
                 )
             except Exception:
                 logger.exception(
-                    "Failed to enqueue kill-switch for flag %s.", flag_id
+                    "Unexpected error in WebSocket handler for session %s.",
+                    claims.session_id,
                 )
-
-        persistence_worker = FlagPersistenceWorker(
-            dispatcher=dispatcher,
-            get_db=deps.get_db,
-            on_kill_switch=_on_kill_switch,
-        )
-
-        dispatcher.start()
-        persistence_worker.start()
-
-        # Start the heartbeat task.
-        heartbeat_task = asyncio.create_task(
-            _heartbeat_loop(
-                websocket,
-                interval=deps.heartbeat_interval_seconds,
-                timeout=deps.heartbeat_timeout_seconds,
-            )
-        )
-
-        # Spawn the kill-switch drain task.  It reads from
-        # ``kill_switch_queue`` (populated by the persistence worker
-        # via ``call_soon_threadsafe``) and sends the kill-switch
-        # message over the WS using the existing ``DeliveryService``
-        # for ``flag_id`` tracking.
-        kill_switch_state: dict[str, Any] = {
-            "sent": False,
-            "grace_task": None,
-            "closed": False,
-            "sent_recorded": asyncio.Event(),
-            "delivery_lock": asyncio.Lock(),
-        }
-
-        kill_switch_drain_task = _start_kill_switch_drain(
-            websocket=websocket,
-            delivery=delivery,
-            kill_switch_queue=kill_switch_queue,
-            kill_switch_state=kill_switch_state,
-            close_grace_seconds=deps.kill_switch_close_grace_seconds,
-            get_db=deps.get_db,
-        )
-
-        try:
-            ready_msg = SessionReadyDeliver(
-                payload=SessionReadyPayload(
-                    session_id=str(session_id_uuid),
-                    status=session_status_value,
-                )
-            )
-            await websocket.send_json(ready_msg.to_json_dict())
-            await _message_loop(
-                websocket=websocket,
-                claims=claims,
-                delivery=delivery,
-                event_buffer=session_buffer,
-                kill_switch_state=kill_switch_state,
-                get_db=deps.get_db,
-            )
-        except WebSocketDisconnect:
-            logger.info(
-                "WebSocket disconnected for session %s.", claims.session_id
-            )
-        except Exception:
-            logger.exception(
-                "Unexpected error in WebSocket handler for session %s.",
-                claims.session_id,
-            )
-        finally:
-            kill_switch_state["closed"] = True
-            # Cancel any pending kill-switch close grace timer.
-            grace_task = kill_switch_state.get("grace_task")
-            if grace_task is not None:
-                grace_task.cancel()
-                kill_switch_state["grace_task"] = None
+            finally:
+                kill_switch_state["closed"] = True
+                # Cancel any pending kill-switch close grace timer.
+                grace_task = kill_switch_state.get("grace_task")
+                if grace_task is not None:
+                    grace_task.cancel()
+                    kill_switch_state["grace_task"] = None
+                    try:
+                        await grace_task
+                    except asyncio.CancelledError:
+                        pass
+                # Cancel the kill-switch drain task first so it stops
+                # trying to send on a closing WS.
+                kill_switch_drain_task.cancel()
                 try:
-                    await grace_task
+                    await kill_switch_drain_task
                 except asyncio.CancelledError:
                     pass
-            # Cancel the kill-switch drain task first so it stops
-            # trying to send on a closing WS.
-            kill_switch_drain_task.cancel()
-            try:
-                await kill_switch_drain_task
-            except asyncio.CancelledError:
-                pass
-            # Stop the dispatcher + persistence worker.  These run
-            # in their own threads and have a bounded drain timeout
-            # to prevent blocking shutdown.
-            persistence_worker.stop(timeout=5.0)
-            dispatcher.stop(timeout=5.0)
-            heartbeat_task.cancel()
-            try:
-                await heartbeat_task
-            except asyncio.CancelledError:
-                pass
+                # Stop the dispatcher + persistence worker.  These run
+                # in their own threads and have a bounded drain timeout
+                # to prevent blocking shutdown.
+                persistence_worker.stop(timeout=5.0)
+                dispatcher.stop(timeout=5.0)
+                heartbeat_task.cancel()
+                try:
+                    await heartbeat_task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            if lease_held:
+                try:
+                    await lease_store.release(claims.session_id, conn_id)
+                except Exception:
+                    logger.exception(
+                        "Failed to release connection lease for session %s.",
+                        claims.session_id,
+                    )
 
     return router
 
@@ -674,18 +807,30 @@ async def _heartbeat_loop(
     *,
     interval: float,
     timeout: float,
+    heartbeat_state: dict[str, float],
 ) -> None:
-    """Send WebSocket pings and track pong responses.
+    """Send application-level JSON pings and enforce pong timeout.
 
     Runs as a background ``asyncio.Task`` for the lifetime of the
     connection.  If no pong is received within ``timeout`` seconds
-    after a ping, the connection is closed with
+    (measured via ``time.monotonic() - heartbeat_state["last_pong_at"]``),
+    or if sending the ping times out, the connection is closed with
     :data:`WS_CLOSE_HEARTBEAT_TIMEOUT`.
     """
 
     try:
         while True:
             await asyncio.sleep(interval)
+            if time.monotonic() - heartbeat_state["last_pong_at"] > timeout:
+                logger.warning("Heartbeat pong timeout; closing connection.")
+                try:
+                    await websocket.close(
+                        code=WS_CLOSE_HEARTBEAT_TIMEOUT,
+                        reason="Heartbeat timeout.",
+                    )
+                except Exception:
+                    pass
+                return
             try:
                 # FastAPI / Starlette exposes send/receive_bytes but
                 # the standard WebSocket ping/pong is handled at the
@@ -697,11 +842,14 @@ async def _heartbeat_loop(
                     timeout=timeout,
                 )
             except asyncio.TimeoutError:
-                logger.warning("Heartbeat timeout; closing connection.")
-                await websocket.close(
-                    code=WS_CLOSE_HEARTBEAT_TIMEOUT,
-                    reason="Heartbeat timeout.",
-                )
+                logger.warning("Heartbeat send timeout; closing connection.")
+                try:
+                    await websocket.close(
+                        code=WS_CLOSE_HEARTBEAT_TIMEOUT,
+                        reason="Heartbeat timeout.",
+                    )
+                except Exception:
+                    pass
                 return
             except Exception:
                 # Connection already closed.
@@ -914,6 +1062,9 @@ async def _message_loop(
     event_buffer: TelemetryEventBuffer,
     kill_switch_state: dict[str, Any] | None = None,
     get_db: Callable[[], Session] | None = None,
+    lease_store: ConnectionLeaseStore | None = None,
+    conn_id: str | None = None,
+    heartbeat_state: dict[str, float] | None = None,
 ) -> None:
     """Receive, validate, buffer, and ack client messages."""
 
@@ -930,8 +1081,23 @@ async def _message_loop(
             )
             return
 
-        # -- Ignore client pong responses ------------------------------
+        # -- Record client pong and renew connection lease -------------
         if raw.get("type") == "pong":
+            if heartbeat_state is not None:
+                heartbeat_state["last_pong_at"] = time.monotonic()
+            if lease_store is not None and conn_id is not None:
+                renewed = await lease_store.renew(claims.session_id, conn_id)
+                if not renewed:
+                    logger.warning(
+                        "Connection lease lost during pong renewal for "
+                        "session %s; closing socket.",
+                        claims.session_id,
+                    )
+                    await websocket.close(
+                        code=WS_CLOSE_HEARTBEAT_TIMEOUT,
+                        reason="Connection lease expired.",
+                    )
+                    return
             continue
 
         # -- Reply to client-initiated ping heartbeats -----------------
