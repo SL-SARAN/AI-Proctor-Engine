@@ -508,11 +508,11 @@ def record_proctor_review(
     Side effects:
 
     * If ``decision_value == "upheld"`` AND the parent
-      :class:`ExamSession` is in ``ACTIVE`` or ``TERMINATED``,
-      transitions the session to ``UNDER_REVIEW``.  ``COMPLETED →
-      UNDER_REVIEW`` is also allowed by the state machine, but
-      recorded here only when ``decision_value == UPHELD`` and the
-      reviewer's call.
+      :class:`ExamSession` is in ``TERMINATED`` or ``COMPLETED``,
+      transitions the session to ``UNDER_REVIEW``.  An ``upheld``
+      review on an ``ACTIVE`` session records the review without
+      changing status so mid-exam reconnects and zero-tolerance
+      automatic termination keep working.
     * Does **not** mutate the :class:`Flag` row — corrections are new
       linked rows, not edits, per :mod:`CLAUDE.md` §"Hard rules".
 
@@ -551,7 +551,6 @@ def record_proctor_review(
 
     new_status = session.status
     if decision_value == "upheld" and session.status in (
-        SessionStatus.ACTIVE,
         SessionStatus.TERMINATED,
         SessionStatus.COMPLETED,
     ):

@@ -43,11 +43,14 @@ _ALLOWED: Final[dict[SessionStatus, frozenset[SessionStatus]]] = {
     SessionStatus.PENDING: frozenset(
         {SessionStatus.ACTIVE, SessionStatus.TERMINATED}
     ),
+    # ``ACTIVE → UNDER_REVIEW`` is deliberately disallowed: an upheld
+    # review on a non-terminating flag mid-exam must not lock out a
+    # reconnecting student or disable automatic termination (since
+    # UNDER_REVIEW is terminal from the engine's perspective).
     SessionStatus.ACTIVE: frozenset(
         {
             SessionStatus.COMPLETED,
             SessionStatus.TERMINATED,
-            SessionStatus.UNDER_REVIEW,
         }
     ),
     SessionStatus.COMPLETED: frozenset({SessionStatus.UNDER_REVIEW}),

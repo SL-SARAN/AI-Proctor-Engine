@@ -357,7 +357,6 @@ class TestStateMachine:
             (SessionStatus.PENDING, SessionStatus.TERMINATED),
             (SessionStatus.ACTIVE, SessionStatus.COMPLETED),
             (SessionStatus.ACTIVE, SessionStatus.TERMINATED),
-            (SessionStatus.ACTIVE, SessionStatus.UNDER_REVIEW),
             (SessionStatus.COMPLETED, SessionStatus.UNDER_REVIEW),
             (SessionStatus.TERMINATED, SessionStatus.UNDER_REVIEW),
         ],
@@ -374,6 +373,7 @@ class TestStateMachine:
             (SessionStatus.PENDING, SessionStatus.COMPLETED),
             (SessionStatus.PENDING, SessionStatus.UNDER_REVIEW),
             (SessionStatus.ACTIVE, SessionStatus.PENDING),
+            (SessionStatus.ACTIVE, SessionStatus.UNDER_REVIEW),
             (SessionStatus.COMPLETED, SessionStatus.ACTIVE),
             (SessionStatus.COMPLETED, SessionStatus.TERMINATED),
             (SessionStatus.TERMINATED, SessionStatus.ACTIVE),
@@ -444,8 +444,11 @@ class TestStateMachine:
         assert SessionStatus.UNDER_REVIEW not in allowed_targets(
             SessionStatus.UNDER_REVIEW
         )
-        assert SessionStatus.UNDER_REVIEW in allowed_targets(
+        assert SessionStatus.UNDER_REVIEW not in allowed_targets(
             SessionStatus.ACTIVE
+        )
+        assert SessionStatus.UNDER_REVIEW in allowed_targets(
+            SessionStatus.TERMINATED
         )
         assert SessionStatus.TERMINATED in allowed_targets(
             SessionStatus.REINSTATED
@@ -1357,9 +1360,9 @@ class TestProctorReviewEndpoint:
         assert r.status_code == 201, r.text
         body = r.json()
         assert body["decision"] == "upheld"
-        assert body["session_status"] == "under_review"
+        assert body["session_status"] == "active"
         db.refresh(session)
-        assert session.status == SessionStatus.UNDER_REVIEW
+        assert session.status == SessionStatus.ACTIVE
         # The Flag row is unchanged (append-only invariant)
         db.refresh(flag)
         assert flag.severity == FlagSeverity.MEDIUM
