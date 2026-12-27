@@ -393,6 +393,13 @@ class FlagPersistenceWorker:
         )
         db.add(termination)
         try:
+            # IMPORTANT: apply_transition() calls db.commit() internally,
+            # which is what atomically commits the entire transaction:
+            # TelemetryEvent rows, Flag, FlagTelemetryEvent links,
+            # accumulated_medium_score delta, TerminationRecord, and the
+            # ExamSession.status -> TERMINATED transition. Do not remove
+            # or decouple that commit without committing all of them
+            # together explicitly.
             apply_transition(exam_session, SessionStatus.TERMINATED, db=db)
         except InvalidSessionTransition as exc:
             # Transition rejected (e.g. already TERMINATED or UNDER_REVIEW):

@@ -35,9 +35,38 @@ depends_on = None
 def upgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
+        # Discover the UNIQUE constraint on termination_records(exam_session_id)
+        # via pg_constraint rather than hard-coding Postgres's default name,
+        # so renamed constraints are still dropped and fresh databases (built
+        # from updated Base.metadata without unique=True) are a clean no-op.
         op.execute(
-            "ALTER TABLE termination_records "
-            "DROP CONSTRAINT IF EXISTS termination_records_exam_session_id_key"
+            """
+            DO $$
+            DECLARE
+                v_conname text;
+            BEGIN
+                FOR v_conname IN
+                    SELECT c.conname
+                    FROM pg_constraint c
+                    JOIN pg_class t ON t.oid = c.conrelid
+                    JOIN pg_namespace n ON n.oid = t.relnamespace
+                    WHERE n.nspname = current_schema()
+                      AND t.relname = 'termination_records'
+                      AND c.contype = 'u'
+                      AND (
+                          SELECT array_agg(a.attname::text ORDER BY a.attnum)
+                          FROM pg_attribute a
+                          WHERE a.attrelid = t.oid
+                            AND a.attnum = ANY(c.conkey)
+                      ) = ARRAY['exam_session_id']
+                LOOP
+                    EXECUTE format(
+                        'ALTER TABLE termination_records DROP CONSTRAINT %I',
+                        v_conname
+                    );
+                END LOOP;
+            END $$
+            """
         )
         op.execute(
             "CREATE INDEX IF NOT EXISTS "

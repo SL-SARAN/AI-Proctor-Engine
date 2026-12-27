@@ -136,13 +136,14 @@ def test_drop_termination_session_unique_migration_on_populated_postgres() -> No
         command.upgrade(config, "20261226_0004")
 
         with engine.begin() as conn:
-            constraint = conn.execute(
+            u_constraints = conn.execute(
                 text(
                     "SELECT conname FROM pg_constraint "
-                    "WHERE conname = 'termination_records_exam_session_id_key'"
+                    "WHERE conrelid = 'termination_records'::regclass "
+                    "AND contype = 'u'"
                 )
-            ).scalar_one_or_none()
-            assert constraint is None
+            ).fetchall()
+            assert u_constraints == []
 
             idx = conn.execute(
                 text(
@@ -185,5 +186,47 @@ def test_drop_termination_session_unique_migration_on_populated_postgres() -> No
                 (term1_id, flag1_id, "second_person"),
                 (term2_id, flag2_id, "second_person"),
             }
+
+            # Verify the termination_record_immutable trigger still blocks UPDATE.
+            from sqlalchemy.exc import ProgrammingError
+
+            with pytest.raises(ProgrammingError, match="termination_records are immutable"):
+                with conn.begin_nested():
+                    conn.execute(
+                        text("UPDATE termination_records SET reason = 'mutated' WHERE id = :id"),
+                        {"id": term1_id},
+                    )
+    finally:
+        engine.dispose()
+
+
+def test_drop_termination_session_unique_migration_on_fresh_postgres() -> None:
+    """Fresh database upgraded straight to head also completes cleanly."""
+    url = _get_integration_url()
+    config = _get_alembic_config(url)
+
+    _reset_database(url)
+    command.upgrade(config, "head")
+
+    engine = create_engine(url, pool_pre_ping=True, future=True)
+    try:
+        with engine.begin() as conn:
+            u_constraints = conn.execute(
+                text(
+                    "SELECT conname FROM pg_constraint "
+                    "WHERE conrelid = 'termination_records'::regclass "
+                    "AND contype = 'u'"
+                )
+            ).fetchall()
+            assert u_constraints == []
+
+            idx = conn.execute(
+                text(
+                    "SELECT indexname FROM pg_indexes "
+                    "WHERE tablename = 'termination_records' "
+                    "AND indexname = 'ix_termination_records_exam_session_created'"
+                )
+            ).scalar_one_or_none()
+            assert idx == "ix_termination_records_exam_session_created"
     finally:
         engine.dispose()
