@@ -1060,11 +1060,11 @@ class EvidenceArtifact(Base):
 class TerminationRecord(Base):
     """Append-only audit record of an automatic session termination.
 
-    The two delivery timestamps (``client_command_sent_at`` /
-    ``client_acknowledged_at`` and ``lms_callback_sent_at`` /
-    ``lms_callback_completed_at``) are the receipt-side proof of the
-    kill-switch and the LMS callback having landed. The check constraints
-    enforce that an acknowledgment cannot predate the send.
+    Because ``termination_records`` rows are strictly immutable (blocked
+    by both ORM listeners and PostgreSQL triggers), post-insert delivery
+    transitions (``sent``, ``acknowledged``, ``failed``) are recorded as
+    append-only rows in :class:`TerminationDeliveryEvent` rather than
+    updating the snapshot columns on this row.
     """
 
     __tablename__ = "termination_records"
@@ -1113,6 +1113,51 @@ class TerminationRecord(Base):
 
     exam_session: Mapped[ExamSession] = relationship(back_populates="termination_records")
     triggering_flag: Mapped[Flag] = relationship(back_populates="termination_records")
+    delivery_events: Mapped[list["TerminationDeliveryEvent"]] = relationship(
+        back_populates="termination_record"
+    )
+
+
+class TerminationDeliveryEvent(Base):
+    """Append-only audit log of kill-switch / LMS delivery transitions.
+
+    Supersedes in-place updates to ``TerminationRecord`` delivery columns
+    so ``termination_records`` remains strictly immutable while preserving
+    real timestamps for ``sent``, ``acknowledged``, and ``failed`` events.
+    """
+
+    __tablename__ = "termination_delivery_events"
+    __table_args__ = (
+        CheckConstraint(
+            "channel IN ('client', 'lms')",
+            name="ck_termination_delivery_event_channel",
+        ),
+        Index(
+            "ix_termination_delivery_events_record_occurred",
+            "termination_record_id",
+            "occurred_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    termination_record_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("termination_records.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    channel: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[DeliveryStatus] = mapped_column(
+        enum_type(DeliveryStatus, "delivery_status"),
+        nullable=False,
+    )
+    answered_questions: Mapped[int | None] = mapped_column(Integer)
+    detail: Mapped[str | None] = mapped_column(String(512))
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    termination_record: Mapped[TerminationRecord] = relationship(
+        back_populates="delivery_events"
+    )
 
 
 class ProctorReview(Base):
@@ -1244,6 +1289,20 @@ def reject_termination_record_delete(*_: object) -> None:
     """Mirror the PostgreSQL trigger for ORM-mediated deletes."""
 
     raise ImmutableRecordError("termination records are immutable")
+
+
+@event.listens_for(TerminationDeliveryEvent, "before_update")
+def reject_termination_delivery_event_update(*_: object) -> None:
+    """Mirror the PostgreSQL trigger for ORM-mediated updates."""
+
+    raise ImmutableRecordError("termination delivery events are immutable")
+
+
+@event.listens_for(TerminationDeliveryEvent, "before_delete")
+def reject_termination_delivery_event_delete(*_: object) -> None:
+    """Mirror the PostgreSQL trigger for ORM-mediated deletes."""
+
+    raise ImmutableRecordError("termination delivery events are immutable")
 
 
 @event.listens_for(Flag, "before_update")

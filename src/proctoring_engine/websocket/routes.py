@@ -548,6 +548,7 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
             kill_switch_queue=kill_switch_queue,
             kill_switch_state=kill_switch_state,
             close_grace_seconds=deps.kill_switch_close_grace_seconds,
+            get_db=deps.get_db,
         )
 
         try:
@@ -564,6 +565,7 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                 delivery=delivery,
                 event_buffer=deps.event_buffer,
                 kill_switch_state=kill_switch_state,
+                get_db=deps.get_db,
             )
         except WebSocketDisconnect:
             logger.info(
@@ -653,6 +655,69 @@ async def _heartbeat_loop(
 # Message loop
 # ---------------------------------------------------------------------------
 
+def _record_delivery_event(
+    get_db: Callable[[], Session] | None,
+    *,
+    flag_id: str,
+    channel: str,
+    status: DeliveryStatus,
+    answered_questions: int | None = None,
+    detail: str | None = None,
+) -> None:
+    """Append an immutable ``TerminationDeliveryEvent`` row for ``flag_id``.
+
+    Failures are logged and swallowed so audit-event recording never
+    prevents sending or acknowledging a kill-switch.
+    """
+    if get_db is None:
+        return
+    try:
+        from datetime import datetime as _dt, timezone as _tz
+        from proctoring_engine.models import (
+            TerminationDeliveryEvent,
+            TerminationRecord,
+        )
+
+        fid = _uuid.UUID(flag_id)
+        db = get_db()
+        try:
+            termination = (
+                db.query(TerminationRecord)
+                .filter(TerminationRecord.triggering_flag_id == fid)
+                .order_by(TerminationRecord.created_at.desc())
+                .first()
+            )
+            if termination is None:
+                logger.warning(
+                    "No TerminationRecord found for flag_id=%s; skipping "
+                    "delivery event (%s/%s).",
+                    flag_id,
+                    channel,
+                    status.value,
+                )
+                return
+            db.add(
+                TerminationDeliveryEvent(
+                    termination_record_id=termination.id,
+                    channel=channel,
+                    status=status,
+                    answered_questions=answered_questions,
+                    detail=detail,
+                    occurred_at=_dt.now(_tz.utc),
+                )
+            )
+            db.commit()
+        finally:
+            db.close()
+    except Exception:
+        logger.exception(
+            "Failed to record TerminationDeliveryEvent for flag %s (%s/%s).",
+            flag_id,
+            channel,
+            status.value,
+        )
+
+
 def _start_kill_switch_drain(
     *,
     websocket: WebSocket,
@@ -660,6 +725,7 @@ def _start_kill_switch_drain(
     kill_switch_queue: asyncio.Queue,
     kill_switch_state: dict[str, Any] | None = None,
     close_grace_seconds: float = 5.0,
+    get_db: Callable[[], Session] | None = None,
 ) -> asyncio.Task:
     """Spawn a task that drains ``kill_switch_queue`` and sends the
     kill-switch messages over the WebSocket.
@@ -710,6 +776,13 @@ def _start_kill_switch_drain(
                     "Kill-switch sent for flag %s (reason=%s).",
                     flag_id, reason,
                 )
+                _record_delivery_event(
+                    get_db,
+                    flag_id=flag_id,
+                    channel="client",
+                    status=DeliveryStatus.SENT,
+                    detail=reason,
+                )
                 if kill_switch_state is not None:
                     kill_switch_state["sent"] = True
                     if kill_switch_state.get("grace_task") is None:
@@ -733,6 +806,7 @@ async def _message_loop(
     delivery: DeliveryService,
     event_buffer: TelemetryEventBuffer,
     kill_switch_state: dict[str, Any] | None = None,
+    get_db: Callable[[], Session] | None = None,
 ) -> None:
     """Receive, validate, buffer, and ack client messages."""
 
@@ -780,6 +854,13 @@ async def _message_loop(
                     "Kill-switch ack received for flag %s in session %s.",
                     flag_id,
                     claims.session_id,
+                )
+                _record_delivery_event(
+                    get_db,
+                    flag_id=flag_id,
+                    channel="client",
+                    status=DeliveryStatus.ACKNOWLEDGED,
+                    answered_questions=message.payload.answered_questions,
                 )
             # Always ack the ack to the client.
             ack = delivery.next_ack()

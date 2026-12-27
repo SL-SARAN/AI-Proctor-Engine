@@ -42,11 +42,14 @@ from proctoring_engine.models import (
     AdminRole,
     AdminUser,
     Base,
+    DeliveryStatus,
     ExamSession,
     Flag,
+    ImmutableRecordError,
     Participant,
     PolicyConfig,
     SessionStatus,
+    TerminationDeliveryEvent,
     TerminationRecord,
 )
 from proctoring_engine.orchestration import (
@@ -317,9 +320,30 @@ def test_frames_after_kill_switch_ignored_and_closed_on_ack(
         time.sleep(0.2)
         db.expire_all()
         assert len(db.query(Flag).filter_by(exam_session_id=exam_session.id).all()) == 1
-        assert len(db.query(TerminationRecord).filter_by(exam_session_id=exam_session.id).all()) == 1
+        terms = db.query(TerminationRecord).filter_by(exam_session_id=exam_session.id).all()
+        assert len(terms) == 1
         assert workers_seen[-1].error_count == 0
         assert db.get(ExamSession, exam_session.id).status == SessionStatus.TERMINATED
+
+        # Append-only delivery events record SENT and ACKNOWLEDGED without
+        # mutating the immutable TerminationRecord row.
+        events = (
+            db.query(TerminationDeliveryEvent)
+            .filter_by(termination_record_id=terms[0].id)
+            .order_by(TerminationDeliveryEvent.occurred_at)
+            .all()
+        )
+        assert [(e.channel, e.status) for e in events] == [
+            ("client", DeliveryStatus.SENT),
+            ("client", DeliveryStatus.ACKNOWLEDGED),
+        ]
+        assert events[1].answered_questions == 10
+
+        # Delivery events themselves are immutable at the ORM layer.
+        events[0].detail = "tampered"
+        with pytest.raises(ImmutableRecordError, match="termination delivery events are immutable"):
+            db.commit()
+        db.rollback()
     finally:
         db.close()
         engine.dispose()
