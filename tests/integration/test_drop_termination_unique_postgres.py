@@ -132,6 +132,27 @@ def test_drop_termination_session_unique_migration_on_populated_postgres() -> No
             db.add_all([session, flag1, flag2, term1])
             db.commit()
 
+        # Re-create the legacy UNIQUE constraint that pre-0004 databases have
+        # (since 20260717_0001 uses current Base.metadata.create_all without
+        # unique=True). Use a non-default name to prove discovery via
+        # pg_constraint drops any constraint name on (exam_session_id).
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "ALTER TABLE termination_records "
+                    "ADD CONSTRAINT termination_records_exam_session_id_key "
+                    "UNIQUE (exam_session_id)"
+                )
+            )
+            pre = conn.execute(
+                text(
+                    "SELECT conname FROM pg_constraint "
+                    "WHERE conrelid = 'termination_records'::regclass "
+                    "AND contype = 'u'"
+                )
+            ).fetchall()
+            assert [r[0] for r in pre] == ["termination_records_exam_session_id_key"]
+
         # Upgrade to 20261226_0004 on populated DB.
         command.upgrade(config, "20261226_0004")
 

@@ -77,6 +77,8 @@ def test_termination_delivery_events_migration_and_trigger_on_postgres() -> None
                 status=SessionStatus.TERMINATED,
                 consent_recorded_at=now,
             )
+            db.add(sess)
+            db.flush()
             flag = Flag(
                 exam_session_id=sess.id,
                 policy_config_id=pol.id,
@@ -88,12 +90,14 @@ def test_termination_delivery_events_migration_and_trigger_on_postgres() -> None
                 triggered_termination=True,
                 detail={},
             )
+            db.add(flag)
+            db.flush()
             tr = TerminationRecord(
                 exam_session_id=sess.id,
                 triggering_flag_id=flag.id,
                 reason="second_person",
             )
-            db.add_all([sess, flag, tr])
+            db.add(tr)
             db.flush()
             ev = TerminationDeliveryEvent(
                 id=uuid.uuid4(),
