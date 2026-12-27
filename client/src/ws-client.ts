@@ -3,6 +3,11 @@ import {
   parseServerMessage,
   KillSwitchPayload,
 } from './envelope.js';
+import {
+  OfflineBuffer,
+  DEFAULT_MAX_OFFLINE_BYTES,
+  DEFAULT_MAX_OFFLINE_ENTRIES,
+} from './offline-buffer.js';
 
 export type WSStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected_terminal';
 
@@ -20,6 +25,9 @@ export interface WsClientOptions {
   // Default (15s) is flagged for calibration against real-world network
   // latency and cold Durable Object startup times.
   sessionReadyTimeoutMs?: number;
+  // Bounded FIFO offline buffer caps (engaged strictly after session_ready).
+  maxOfflineEntries?: number;
+  maxOfflineBytes?: number;
 }
 
 /**
@@ -39,6 +47,10 @@ export class WsClient {
 
   // Track if we purposefully disconnected or if it's considered terminal
   private isTerminal = false;
+  // Buffering is strictly gated behind at least one server `session_ready`
+  // so pre-consent / rejected sessions never accumulate frames.
+  private hasBeenReady = false;
+  private readonly offlineBuffer: OfflineBuffer;
 
   constructor(options: WsClientOptions) {
     this.options = {
@@ -53,7 +65,13 @@ export class WsClient {
       // Flagged for calibration: generous enough for a slow network plus
       // cold Durable Object start + origin handshake DB/identity checks.
       sessionReadyTimeoutMs: options.sessionReadyTimeoutMs ?? 15000,
+      maxOfflineEntries: options.maxOfflineEntries ?? DEFAULT_MAX_OFFLINE_ENTRIES,
+      maxOfflineBytes: options.maxOfflineBytes ?? DEFAULT_MAX_OFFLINE_BYTES,
     };
+    this.offlineBuffer = new OfflineBuffer({
+      maxEntries: this.options.maxOfflineEntries,
+      maxBytes: this.options.maxOfflineBytes,
+    });
   }
 
   public connect() {
@@ -117,14 +135,45 @@ export class WsClient {
   }
 
   /**
-   * Enqueue a message. If the session is not validated and connected,
-   * it is synchronously dropped. (We don't queue messages offline; we're
-   * sampling live data, and we must not emit telemetry before session_ready.)
+   * Send a message immediately when connected, or buffer it in the bounded
+   * FIFO offline ring buffer strictly AFTER `session_ready` has been received
+   * at least once. Pre-consent / unauthenticated / terminal messages are
+   * dropped synchronously.
    */
   public send(msg: ClientEnvelope) {
+    // Always allow kill_switch_ack on an OPEN socket, even if kill_switch
+    // arrived before session_ready during a reconnect.
+    if (
+      msg.type === 'kill_switch_ack' &&
+      this.ws?.readyState === WebSocket.OPEN
+    ) {
+      this.ws.send(JSON.stringify(msg));
+      return;
+    }
     if (this.ws?.readyState === WebSocket.OPEN && this.status === 'connected') {
       this.ws.send(JSON.stringify(msg));
+      return;
     }
+    if (this.hasBeenReady && !this.isTerminal) {
+      this.offlineBuffer.push(msg);
+    }
+  }
+
+  /**
+   * Drain any offline-buffered envelopes in chronological (`captured_at`)
+   * ascending order (e.g., to seal into the evidence bundle on kill-switch
+   * or `pagehide`).
+   */
+  public drainOfflineBuffer(): ClientEnvelope[] {
+    return this.offlineBuffer.drainChronological().map((entry) => entry.envelope);
+  }
+
+  public getOfflineBufferStats(): { size: number; bytes: number; dropped: number } {
+    return {
+      size: this.offlineBuffer.size(),
+      bytes: this.offlineBuffer.byteSize(),
+      dropped: this.offlineBuffer.getDroppedCount(),
+    };
   }
 
   private handleOpen() {
@@ -174,6 +223,14 @@ export class WsClient {
     if (msg.type === 'session_ready') {
       this.clearSessionReadyTimer();
       this.reconnectAttempt = 0;
+      this.hasBeenReady = true;
+      // Drain buffered frames/events in chronological order BEFORE notifying
+      // listeners or resuming live streaming. If sending fails mid-drain,
+      // stay out of 'connected' so live sends cannot overtake older entries.
+      const flushedAll = this.flushOfflineBufferOnConnect();
+      if (!flushedAll) {
+        return;
+      }
       this.setStatus('connected');
       this.startHeartbeat();
       return;
@@ -215,8 +272,37 @@ export class WsClient {
     console.warn('WebSocket error:', event);
   }
 
+  private flushOfflineBufferOnConnect(): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const entries = this.offlineBuffer.drainChronological();
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        // Re-queue remaining entries if socket closed mid-drain.
+        for (let j = i; j < entries.length; j++) {
+          this.offlineBuffer.push(entries[j]!.envelope);
+        }
+        return false;
+      }
+      try {
+        this.ws.send(entry.serialized);
+      } catch {
+        for (let j = i; j < entries.length; j++) {
+          this.offlineBuffer.push(entries[j]!.envelope);
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
   private handleTerminalDisconnect(reason: string) {
     this.isTerminal = true;
+    if (!this.hasBeenReady) {
+      this.offlineBuffer.clear();
+    }
     this.clearSessionReadyTimer();
     this.stopHeartbeat();
     this.clearReconnect();

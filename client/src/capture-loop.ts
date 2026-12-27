@@ -95,6 +95,7 @@ export class CaptureLoop {
   private frameCount: number = 0;
   private isRunningFlag: boolean = false;
   private isInitializingFlag: boolean = false;
+  private stopRequested: boolean = false;
   private initError: Error | null = null;
 
   constructor(deps: CaptureLoopDeps) {
@@ -117,20 +118,37 @@ export class CaptureLoop {
     }
 
     this.isInitializingFlag = true;
+    this.stopRequested = false;
     this.initError = null;
 
     try {
       // Initialize media capture
-      this.mediaCapture = await initMediaCapture({
+      const mediaCapture = await initMediaCapture({
         width: 640,
         height: 480,
         frameRate: 30,
         mirror: true,
       });
+      if (this.stopRequested) {
+        mediaCapture.destroy();
+        this.isInitializingFlag = false;
+        return;
+      }
+      this.mediaCapture = mediaCapture;
 
       // Initialize face inference
-      this.faceInference = new FaceInferenceRunner();
-      await this.faceInference.initialize();
+      const faceInference = new FaceInferenceRunner();
+      await faceInference.initialize();
+      if (this.stopRequested) {
+        faceInference.destroy();
+        if (this.mediaCapture) {
+          this.mediaCapture.destroy();
+          this.mediaCapture = null;
+        }
+        this.isInitializingFlag = false;
+        return;
+      }
+      this.faceInference = faceInference;
 
       this.isRunningFlag = true;
       this.isInitializingFlag = false;
@@ -151,6 +169,7 @@ export class CaptureLoop {
    * Stop the capture loop and release resources.
    */
   stop(): void {
+    this.stopRequested = true;
     this.isRunningFlag = false;
 
     if (this.animationFrameId !== null) {
@@ -250,7 +269,7 @@ export class CaptureLoop {
 
     // Check if it's time for a heavy frame
     if (timestamp - this.lastHeavyFrameTime >= this.config.heavyFrameIntervalMs) {
-      this.processHeavyFrame(video, timestamp, videoWidth, videoHeight);
+      this.processHeavyFrame(video, videoWidth, videoHeight);
       this.lastHeavyFrameTime = timestamp;
     }
 
@@ -279,7 +298,6 @@ export class CaptureLoop {
 
   private processHeavyFrame(
     video: HTMLVideoElement,
-    timestamp: number,
     videoWidth: number,
     videoHeight: number
   ): void {
@@ -289,11 +307,15 @@ export class CaptureLoop {
       return;
     }
 
+    // Use wall-clock UTC epoch ms (Date.now()), NOT rAF DOMHighResTimeStamp,
+    // so RollingBuffer eviction and backend GazeAwayEvent windows match.
+    const capturedAtMs = Date.now();
+
     // Add to rolling buffer (JPEG only — the server runs its own
     // FaceLandmarker on the raw frame for gaze/identity/object
     // detection, so no client-side landmarks are stored).
     const bufferEntry = {
-      timestamp,
+      timestamp: capturedAtMs,
       jpegBase64,
       landmarks: null,
       dimensions: [videoWidth, videoHeight] as [number, number],
@@ -307,7 +329,12 @@ export class CaptureLoop {
       encoding: 'jpeg',
     };
 
-    const envelope = buildEnvelope('telemetry_heavy_frame', this.sessionId, payload);
+    const envelope = buildEnvelope(
+      'telemetry_heavy_frame',
+      this.sessionId,
+      payload,
+      new Date(capturedAtMs),
+    );
     this.ws.send(envelope);
   }
 }

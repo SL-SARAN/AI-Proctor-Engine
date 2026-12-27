@@ -13,9 +13,14 @@ import { consumeRedirectFragment, RedirectError } from './redirect.js';
 import { WsClient, WSStatus } from './ws-client.js';
 import { attachBrowserEventListeners } from './browser-events.js';
 import { buildEnvelope, BrowserEventType, KillSwitchPayload } from './envelope.js';
-import { RollingBuffer } from './rolling-buffer.js';
+import { RollingBuffer, RollingBufferEntry } from './rolling-buffer.js';
 import { handleKillSwitch } from './kill-switch.js';
 import { CaptureLoop } from './capture-loop.js';
+import {
+  sealAndUploadEvidence,
+  uploadEvidenceSyncForPageHide,
+} from './evidence-upload.js';
+import { ClientEnvelope } from './envelope.js';
 
 function showError(msg: string): void {
   const el = document.getElementById('error-display');
@@ -46,7 +51,7 @@ function updateStatusUI(status: WSStatus): void {
   }
 }
 
-export function boot(): void {
+export function boot(): () => void {
   // 1. Extract launch params from URL fragment
   let sessionToken: string;
   let sessionId: string;
@@ -61,7 +66,7 @@ export function boot(): void {
     } else {
       showError('Unexpected error during launch.');
     }
-    return;
+    return () => {};
   }
 
   // 2. Create rolling buffer (10 seconds window)
@@ -101,6 +106,12 @@ export function boot(): void {
   }
 
   // 4. Create WebSocket client
+  let activeFlagId: string | null = null;
+  let activeKillReason = 'terminated';
+  let evidenceUploadSucceeded = false;
+  let pendingRollingEntries: RollingBufferEntry[] = [];
+  let pendingOfflineEnvelopes: ClientEnvelope[] = [];
+
   const ws = new WsClient({
     url: wsUrl,
     sessionToken,
@@ -115,11 +126,42 @@ export function boot(): void {
       }
     },
     onKillSwitch: (payload: KillSwitchPayload) => {
-      handleKillSwitch(payload, {
+      activeFlagId = payload.flag_id;
+      activeKillReason = payload.reason;
+      if (captureLoop) {
+        captureLoop.stop();
+      }
+      const ksResult = handleKillSwitch(payload, {
         ws,
         sessionId,
         rollingBuffer,
       });
+      const offlineEnvelopes = ws.drainOfflineBuffer();
+      if (!evidenceUploadSucceeded) {
+        // Retain drained entries until upload succeeds so a transient error
+        // or immediate pagehide can still retry with keepalive: true.
+        pendingRollingEntries = pendingRollingEntries.concat(
+          ksResult.bufferedEntries,
+        );
+        pendingOfflineEnvelopes = pendingOfflineEnvelopes.concat(
+          offlineEnvelopes,
+        );
+        void sealAndUploadEvidence({
+          sessionId,
+          sessionToken,
+          flagId: ksResult.flagId,
+          reason: ksResult.reason,
+          rollingEntries: pendingRollingEntries,
+          offlineEnvelopes: pendingOfflineEnvelopes,
+          isPageHide: false,
+        }).then((res) => {
+          if (res.uploaded) {
+            evidenceUploadSucceeded = true;
+            pendingRollingEntries = [];
+            pendingOfflineEnvelopes = [];
+          }
+        });
+      }
     },
     onDisconnect: (reason: string) => {
       showError(`Disconnected: ${reason}`);
@@ -127,7 +169,7 @@ export function boot(): void {
   });
 
   // 5. Attach browser event listeners
-  attachBrowserEventListeners(
+  const detachBrowserEvents = attachBrowserEventListeners(
     (eventType: BrowserEventType, detail: Record<string, unknown>) => {
       const envelope = buildEnvelope('browser_event', sessionId, {
         event_type: eventType,
@@ -141,12 +183,55 @@ export function boot(): void {
   //    once the connection reaches 'connected' state.
   ws.connect();
 
-  // Clean up capture loop on page unload
-  window.addEventListener('beforeunload', () => {
+  // Clean up capture loop and flush any sealed evidence synchronously on pagehide
+  const onPageHide = (): void => {
     if (captureLoop) {
       captureLoop.stop();
     }
-  });
+    if (activeFlagId && !evidenceUploadSucceeded) {
+      pendingRollingEntries = pendingRollingEntries.concat(
+        rollingBuffer.drain(),
+      );
+      pendingOfflineEnvelopes = pendingOfflineEnvelopes.concat(
+        ws.drainOfflineBuffer(),
+      );
+      // Dispatch synchronously with zero awaits so the browser honors keepalive.
+      void uploadEvidenceSyncForPageHide({
+        sessionId,
+        sessionToken,
+        flagId: activeFlagId,
+        reason: activeKillReason,
+        rollingEntries: pendingRollingEntries,
+        offlineEnvelopes: pendingOfflineEnvelopes,
+        isPageHide: true,
+      }).then((res) => {
+        if (res.uploaded) {
+          evidenceUploadSucceeded = true;
+          pendingRollingEntries = [];
+          pendingOfflineEnvelopes = [];
+        }
+      });
+    }
+  };
+
+  const onBeforeUnload = (): void => {
+    if (captureLoop) {
+      captureLoop.stop();
+    }
+  };
+
+  window.addEventListener('pagehide', onPageHide);
+  window.addEventListener('beforeunload', onBeforeUnload);
+
+  return () => {
+    detachBrowserEvents();
+    window.removeEventListener('pagehide', onPageHide);
+    window.removeEventListener('beforeunload', onBeforeUnload);
+    if (captureLoop) {
+      captureLoop.stop();
+    }
+    ws.disconnect();
+  };
 }
 
 // Boot on DOMContentLoaded if document is still loading, otherwise
