@@ -136,6 +136,7 @@ class _WsRouterDeps:
     event_buffer: TelemetryEventBuffer
     heartbeat_interval_seconds: float = 15.0
     heartbeat_timeout_seconds: float = 30.0
+    kill_switch_close_grace_seconds: float = 5.0
 
 
 # ---------------------------------------------------------------------------
@@ -536,10 +537,17 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
         # via ``call_soon_threadsafe``) and sends the kill-switch
         # message over the WS using the existing ``DeliveryService``
         # for ``flag_id`` tracking.
+        kill_switch_state: dict[str, Any] = {
+            "sent": False,
+            "grace_task": None,
+        }
+
         kill_switch_drain_task = _start_kill_switch_drain(
             websocket=websocket,
             delivery=delivery,
             kill_switch_queue=kill_switch_queue,
+            kill_switch_state=kill_switch_state,
+            close_grace_seconds=deps.kill_switch_close_grace_seconds,
         )
 
         try:
@@ -555,6 +563,7 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                 claims=claims,
                 delivery=delivery,
                 event_buffer=deps.event_buffer,
+                kill_switch_state=kill_switch_state,
             )
         except WebSocketDisconnect:
             logger.info(
@@ -566,6 +575,14 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                 claims.session_id,
             )
         finally:
+            # Cancel any pending kill-switch close grace timer.
+            grace_task = kill_switch_state.get("grace_task")
+            if grace_task is not None:
+                grace_task.cancel()
+                try:
+                    await grace_task
+                except asyncio.CancelledError:
+                    pass
             # Cancel the kill-switch drain task first so it stops
             # trying to send on a closing WS.
             kill_switch_drain_task.cancel()
@@ -641,6 +658,8 @@ def _start_kill_switch_drain(
     websocket: WebSocket,
     delivery: DeliveryService,
     kill_switch_queue: asyncio.Queue,
+    kill_switch_state: dict[str, Any] | None = None,
+    close_grace_seconds: float = 5.0,
 ) -> asyncio.Task:
     """Spawn a task that drains ``kill_switch_queue`` and sends the
     kill-switch messages over the WebSocket.
@@ -651,9 +670,29 @@ def _start_kill_switch_drain(
     1. Calls ``delivery.prepare_kill_switch(flag_id, reason)`` to
        build the kill-switch message and register it as pending.
     2. Sends the message via ``websocket.send_json(...)``.
+    3. Marks ``kill_switch_state["sent"] = True`` so subsequent
+       telemetry frames are ignored and schedules a grace-timeout
+       close in case the client never sends ``kill_switch_ack``.
 
     Returns the task handle so the caller can cancel it on disconnect.
     """
+
+    async def _close_after_grace() -> None:
+        try:
+            await asyncio.sleep(close_grace_seconds)
+            logger.info(
+                "Closing WebSocket after kill-switch grace timeout (%.2fs).",
+                close_grace_seconds,
+            )
+            await websocket.close(
+                code=WS_CLOSE_SESSION_INVALID,
+                reason="Session terminated.",
+            )
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            # Connection may already be closed.
+            return
 
     async def _drain() -> None:
         while True:
@@ -671,6 +710,13 @@ def _start_kill_switch_drain(
                     "Kill-switch sent for flag %s (reason=%s).",
                     flag_id, reason,
                 )
+                if kill_switch_state is not None:
+                    kill_switch_state["sent"] = True
+                    if kill_switch_state.get("grace_task") is None:
+                        kill_switch_state["grace_task"] = asyncio.create_task(
+                            _close_after_grace(),
+                            name="KillSwitchCloseGrace",
+                        )
             except Exception:
                 logger.exception(
                     "Failed to send kill-switch for flag %s; "
@@ -686,6 +732,7 @@ async def _message_loop(
     claims: SessionClaims,
     delivery: DeliveryService,
     event_buffer: TelemetryEventBuffer,
+    kill_switch_state: dict[str, Any] | None = None,
 ) -> None:
     """Receive, validate, buffer, and ack client messages."""
 
@@ -737,6 +784,31 @@ async def _message_loop(
             # Always ack the ack to the client.
             ack = delivery.next_ack()
             await websocket.send_json(ack.to_json_dict())
+            # Close the socket cleanly once a kill-switch has been
+            # acknowledged (cancelling the grace timer).
+            if matched or (kill_switch_state and kill_switch_state.get("sent")):
+                grace_task = (
+                    kill_switch_state.get("grace_task")
+                    if kill_switch_state is not None
+                    else None
+                )
+                if grace_task is not None:
+                    grace_task.cancel()
+                    kill_switch_state["grace_task"] = None
+                await websocket.close(
+                    code=WS_CLOSE_SESSION_INVALID,
+                    reason="Session terminated.",
+                )
+                return
+            continue
+
+        # -- Ignore telemetry after kill-switch has been delivered -----
+        if kill_switch_state and kill_switch_state.get("sent"):
+            logger.debug(
+                "Ignoring post-kill-switch message type=%s for session %s.",
+                message.type,
+                claims.session_id,
+            )
             continue
 
         # -- Buffer the telemetry event --------------------------------

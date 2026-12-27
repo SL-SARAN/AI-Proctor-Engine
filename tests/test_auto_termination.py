@@ -103,7 +103,7 @@ def _wait_for_flags(db: Session, session_id: uuid.UUID, min_count: int = 1) -> l
     )
 
 
-def _build_env():
+def _build_env(*, kill_switch_close_grace_seconds: float = 5.0):
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -181,6 +181,7 @@ def _build_env():
                 event_buffer=TelemetryEventBuffer(maxlen=128),
                 heartbeat_interval_seconds=300,
                 heartbeat_timeout_seconds=300,
+                kill_switch_close_grace_seconds=kill_switch_close_grace_seconds,
             )
         )
     )
@@ -258,11 +259,12 @@ def test_auto_termination_sets_status_terminated_and_enables_reinstate() -> None
         engine.dispose()
 
 
-def test_frames_after_kill_switch_on_live_socket(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Record current STEP_C behavior when frames arrive after kill_switch on the same socket.
-
-    Does NOT change STEP_C behavior — documents what happens today so a
-    product decision can be made on closing vs ignoring post-kill-switch frames.
+def test_frames_after_kill_switch_ignored_and_closed_on_ack(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After kill_switch is delivered:
+    - subsequent telemetry frames are ignored (never buffered or acked);
+    - kill_switch_ack is acked and then the server closes the socket with 4003.
     """
     workers_seen: list[FlagPersistenceWorker] = []
     orig_start = FlagPersistenceWorker.start
@@ -284,45 +286,67 @@ def test_frames_after_kill_switch_on_live_socket(monkeypatch: pytest.MonkeyPatch
                 ws.send_json(_env_light(str(exam_session.id), face_count=2))
                 assert ws.receive_json()["type"] == "ack"
 
-            _wait_for_flags(db, exam_session.id, min_count=1)
+            flags = _wait_for_flags(db, exam_session.id, min_count=1)
+            flag_id = str(flags[0].id)
             ks = ws.receive_json()
             assert ks["type"] == "kill_switch"
 
-            # Without closing the socket, send 3 more face_count=2 frames.
-            post_acks = []
+            # Frames sent after kill_switch must be silently ignored (no ack).
             for _ in range(3):
                 ws.send_json(_env_light(str(exam_session.id), face_count=2))
-                post_acks.append(ws.receive_json())
 
-            # Flush with one benign frame to observe any queued kill_switch without blocking.
-            ws.send_json(_env_light(str(exam_session.id), face_count=1))
-            flush_msgs = []
-            while True:
-                msg = ws.receive_json()
-                flush_msgs.append(msg)
-                if msg.get("type") == "ack":
-                    break
-
-            time.sleep(0.3)
-            db.expire_all()
-            flags = db.query(Flag).filter_by(exam_session_id=exam_session.id).all()
-            terms = db.query(TerminationRecord).filter_by(exam_session_id=exam_session.id).all()
-            worker_errors = workers_seen[-1].error_count if workers_seen else None
-            post_kill_switches = [m for m in flush_msgs if m.get("type") == "kill_switch"]
-
-            print(
-                f"POST_KS_OBSERVATION | post_acks={[a['type'] for a in post_acks]} "
-                f"| post_kill_switches={post_kill_switches} "
-                f"| flag_count={len(flags)} | termination_count={len(terms)} "
-                f"| worker_error_count={worker_errors} "
-                f"| status={db.get(ExamSession, exam_session.id).status.value}"
+            # Sending kill_switch_ack returns the ack for the ack (seq 3, proving
+            # the 3 ignored frames were not acked or buffered) and closes with 4003.
+            ws.send_json(
+                {
+                    "type": "kill_switch_ack",
+                    "session_id": str(exam_session.id),
+                    "captured_at": datetime.now(timezone.utc).isoformat(),
+                    "payload": {"flag_id": flag_id, "answered_questions": 10},
+                }
             )
+            ack = ws.receive_json()
+            assert ack["type"] == "ack"
+            assert ack["payload"]["seq"] == 3
 
-            assert all(a["type"] == "ack" for a in post_acks)
-            assert post_kill_switches == []
-            assert len(flags) == 1
-            assert len(terms) == 1
-            assert worker_errors == 0
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws.receive_json()
+            assert exc_info.value.code == 4003
+            assert exc_info.value.reason == "Session terminated."
+
+        time.sleep(0.2)
+        db.expire_all()
+        assert len(db.query(Flag).filter_by(exam_session_id=exam_session.id).all()) == 1
+        assert len(db.query(TerminationRecord).filter_by(exam_session_id=exam_session.id).all()) == 1
+        assert workers_seen[-1].error_count == 0
+        assert db.get(ExamSession, exam_session.id).status == SessionStatus.TERMINATED
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_kill_switch_closes_after_grace_timeout_without_ack() -> None:
+    """If the client never sends kill_switch_ack, the server closes after grace timeout."""
+    engine, _SessionLocal, db, exam_session, learner_token, _proctor_token, client = _build_env(
+        kill_switch_close_grace_seconds=0.15,
+    )
+    sub = ["proctoring-v1", f"proctoring-v1.{learner_token}"]
+    try:
+        with client.websocket_connect("/ws", subprotocols=sub) as ws:
+            assert ws.receive_json()["type"] == "session_ready"
+
+            for _ in range(3):
+                ws.send_json(_env_light(str(exam_session.id), face_count=2))
+                assert ws.receive_json()["type"] == "ack"
+
+            ks = ws.receive_json()
+            assert ks["type"] == "kill_switch"
+
+            # Do NOT send kill_switch_ack; wait for server-initiated close.
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws.receive_json()
+            assert exc_info.value.code == 4003
+            assert exc_info.value.reason == "Session terminated."
     finally:
         db.close()
         engine.dispose()
