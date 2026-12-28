@@ -92,6 +92,48 @@ class SessionStatusResponse(BaseModel):
     ended_at: datetime | None
     retention_expires_at: datetime | None
     accumulated_medium_score: float = Field(ge=0.0)
+    lms_delivery_status: str | None = None
+    last_delivery_error: str | None = None
+    lms_delivery_attempt_count: int = 0
+    lms_delivery_outbox_id: uuid.UUID | None = None
+
+
+class LmsDeliveryOutboxResponse(BaseModel):
+    """One row from ``lms_delivery_outbox`` for admin visibility/retry."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    id: uuid.UUID
+    exam_session_id: uuid.UUID
+    target_status: str
+    idempotency_key: str
+    status: str
+    attempt_count: int
+    max_attempts: int
+    next_attempt_at: datetime
+    last_error: str | None
+    last_http_status: int | None
+    delivered_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+    @classmethod
+    def from_orm(cls, orm: Any) -> "LmsDeliveryOutboxResponse":
+        return cls(
+            id=orm.id,
+            exam_session_id=orm.exam_session_id,
+            target_status=orm.target_status,
+            idempotency_key=orm.idempotency_key,
+            status=orm.status.value if hasattr(orm.status, "value") else str(orm.status),
+            attempt_count=orm.attempt_count,
+            max_attempts=orm.max_attempts,
+            next_attempt_at=orm.next_attempt_at,
+            last_error=orm.last_error,
+            last_http_status=orm.last_http_status,
+            delivered_at=orm.delivered_at,
+            created_at=orm.created_at,
+            updated_at=orm.updated_at,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -592,6 +634,7 @@ __all__ = [
     "FlagListResponse",
     "FlagReviewResponse",
     "IdentityOverrideResponse",
+    "LmsDeliveryOutboxResponse",
     "PolicyConfigResponse",
     "ProctorReviewCreatedResponse",
     "ProctorReviewResponse",

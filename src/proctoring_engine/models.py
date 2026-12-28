@@ -211,6 +211,15 @@ class DeliveryStatus(str, enum.Enum):
     FAILED = "failed"
 
 
+class LmsDeliveryStatus(str, enum.Enum):
+    """Transactional outbox lifecycle for outbound LMS status callbacks."""
+
+    PENDING = "pending"
+    DELIVERED = "delivered"
+    FAILED_RETRYING = "failed_retrying"
+    DEAD_LETTER = "dead_letter"
+
+
 class ReviewDecision(str, enum.Enum):
     """The four terminal outcomes a human proctor can record."""
 
@@ -714,6 +723,9 @@ class ExamSession(Base):
     identity_overrides: Mapped[list["IdentityVerificationOverrideRequest"]] = relationship(
         back_populates="exam_session", cascade="all, delete-orphan"
     )
+    lms_deliveries: Mapped[list["LmsDeliveryOutbox"]] = relationship(
+        back_populates="exam_session", cascade="all, delete-orphan"
+    )
 
     @validates("accumulated_medium_score")
     def validate_accumulated_medium_score(self, _: str, value: float) -> float:
@@ -1162,6 +1174,77 @@ class TerminationDeliveryEvent(Base):
     termination_record: Mapped[TerminationRecord] = relationship(
         back_populates="delivery_events"
     )
+
+
+class LmsDeliveryOutbox(Base):
+    """Transactional outbox for outbound LMS callbacks (LTI 1.3 AGS / webhook).
+
+    Written inside ``apply_transition``'s ``SELECT ... FOR UPDATE``
+    transaction whenever an ``ExamSession`` moves to ``TERMINATED`` or
+    ``COMPLETED`` so a process crash after commit never drops an LMS
+    notification.  Background workers claim due rows with
+    ``FOR UPDATE SKIP LOCKED`` and send them with an ``Idempotency-Key``
+    header (``{exam_session_id}:{id}``).
+    """
+
+    __tablename__ = "lms_delivery_outbox"
+    __table_args__ = (
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_lms_delivery_outbox_attempt_nonneg",
+        ),
+        CheckConstraint(
+            "max_attempts >= 1",
+            name="ck_lms_delivery_outbox_max_attempts_pos",
+        ),
+        Index(
+            "ix_lms_delivery_outbox_status_next_attempt",
+            "status",
+            "next_attempt_at",
+        ),
+        Index(
+            "ix_lms_delivery_outbox_session_created",
+            "exam_session_id",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    exam_session_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("exam_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    target_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(
+        String(128), nullable=False, unique=True
+    )
+    status: Mapped[LmsDeliveryStatus] = mapped_column(
+        enum_type(LmsDeliveryStatus, "lms_delivery_status"),
+        nullable=False,
+        default=LmsDeliveryStatus.PENDING,
+    )
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JsonPayload, nullable=False, default=dict
+    )
+    last_error: Mapped[str | None] = mapped_column(String(1024))
+    last_http_status: Mapped[int | None] = mapped_column(Integer)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    exam_session: Mapped[ExamSession] = relationship(back_populates="lms_deliveries")
 
 
 class ProctorReview(Base):

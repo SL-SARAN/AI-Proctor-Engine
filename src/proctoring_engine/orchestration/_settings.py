@@ -58,6 +58,9 @@ class OrchestrationSettings:
 
     internal_terminate_token: str
     retention_default_seconds: int = _DEFAULT_RETENTION_SECONDS
+    lms_callback_url: str | None = None
+    lms_callback_bearer_token: str | None = None
+    lms_delivery_max_attempts: int = 5
 
     def __post_init__(self) -> None:
         if (
@@ -73,6 +76,8 @@ class OrchestrationSettings:
             raise ValueError(
                 "retention_default_seconds must be a positive integer"
             )
+        if self.lms_delivery_max_attempts < 1:
+            raise ValueError("lms_delivery_max_attempts must be >= 1")
 
 
 #: Process-local cache populated by :func:`get_orchestration_settings`
@@ -138,6 +143,9 @@ def _load_from_env() -> OrchestrationSettings:
             "ORCHESTRATION_RETENTION_DEFAULT_SECONDS",
             _DEFAULT_RETENTION_SECONDS,
         ),
+        lms_callback_url=getenv("LMS_CALLBACK_URL") or None,
+        lms_callback_bearer_token=getenv("LMS_CALLBACK_BEARER_TOKEN") or None,
+        lms_delivery_max_attempts=_int("LMS_DELIVERY_MAX_ATTEMPTS", 5),
     )
 
 

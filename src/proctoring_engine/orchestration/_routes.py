@@ -115,6 +115,12 @@ from proctoring_engine.orchestration._flag_persistence import (
     FlagPersistenceError,
     assert_flag_present,
 )
+from proctoring_engine.orchestration._lms_delivery import (
+    LmsDeliveryAlreadyDeliveredError,
+    LmsDeliveryNotFoundError,
+    list_lms_deliveries_for_session,
+    retry_lms_delivery,
+)
 from proctoring_engine.orchestration._schemas import (
     AccommodationExemptionResponse,
     AdminUserResponse,
@@ -125,6 +131,7 @@ from proctoring_engine.orchestration._schemas import (
     FlagListResponse,
     FlagReviewResponse,
     IdentityOverrideResponse,
+    LmsDeliveryOutboxResponse,
     PolicyConfigResponse,
     ProctorReviewCreatedResponse,
     SealEvidenceApiRequest,
@@ -241,18 +248,100 @@ def build_orchestration_router(deps: _OrchestrationDeps) -> APIRouter:
     def get_session_status(
         ctx: tuple[Any, ExamSession] = Depends(session_owner_dep),
     ) -> SessionStatusResponse:
-        _claims, exam_session = ctx
-        return SessionStatusResponse(
-            session_id=exam_session.id,
-            status=exam_session.status.value,
-            consent_recorded=exam_session.consent_recorded_at is not None,
-            started_at=exam_session.started_at,
-            ended_at=exam_session.ended_at,
-            retention_expires_at=exam_session.retention_expires_at,
-            accumulated_medium_score=float(
-                exam_session.accumulated_medium_score
-            ),
-        )
+        from sqlalchemy.orm import object_session
+
+        claims, exam_session = ctx
+        attached_db = object_session(exam_session)
+        owns_db = attached_db is None
+        db = deps.get_db() if owns_db else attached_db
+        try:
+            deliveries = list_lms_deliveries_for_session(db, exam_session.id)
+            latest = deliveries[0] if deliveries else None
+            latest_status = (
+                latest.status.value
+                if latest is not None and hasattr(latest.status, "value")
+                else (str(latest.status) if latest is not None else None)
+            )
+            # Never leak internal error strings (callback URLs, TLS errors,
+            # upstream LMS HTTP bodies) or outbox UUIDs to learner tokens.
+            is_privileged = claims.role in (
+                AppRole.ADMIN,
+                AppRole.PROCTOR,
+                AppRole.INSTRUCTOR,
+            )
+            return SessionStatusResponse(
+                session_id=exam_session.id,
+                status=exam_session.status.value,
+                consent_recorded=exam_session.consent_recorded_at is not None,
+                started_at=exam_session.started_at,
+                ended_at=exam_session.ended_at,
+                retention_expires_at=exam_session.retention_expires_at,
+                accumulated_medium_score=float(
+                    exam_session.accumulated_medium_score
+                ),
+                lms_delivery_status=latest_status,
+                last_delivery_error=(
+                    latest.last_error
+                    if (is_privileged and latest is not None)
+                    else None
+                ),
+                lms_delivery_attempt_count=(
+                    latest.attempt_count
+                    if (is_privileged and latest is not None)
+                    else 0
+                ),
+                lms_delivery_outbox_id=(
+                    latest.id
+                    if (is_privileged and latest is not None)
+                    else None
+                ),
+            )
+        finally:
+            if owns_db:
+                db.close()
+
+    # ------------------------------------------------------------------
+    # /admin/sessions/{session_id}/lms-delivery  &  manual retry
+    # ------------------------------------------------------------------
+
+    @router.get(
+        "/admin/sessions/{session_id}/lms-delivery",
+        response_model=list[LmsDeliveryOutboxResponse],
+    )
+    def get_session_lms_delivery(
+        session_id: _uuid.UUID = Path(...),
+        _admin: AdminUser = Depends(admin_role_dep),
+    ) -> list[LmsDeliveryOutboxResponse]:
+        db = deps.get_db()
+        try:
+            assert_session_exists(db, session_id)
+            rows = list_lms_deliveries_for_session(db, session_id)
+            return [LmsDeliveryOutboxResponse.from_orm(row) for row in rows]
+        except FlagNotFoundError as exc:
+            raise _http_error("session_not_found", str(exc)) from exc
+        finally:
+            db.close()
+
+    @router.post(
+        "/admin/lms-delivery/{outbox_id}/retry",
+        response_model=LmsDeliveryOutboxResponse,
+    )
+    def post_retry_lms_delivery(
+        outbox_id: _uuid.UUID = Path(...),
+        _admin: AdminUser = Depends(admin_role_dep),
+    ) -> LmsDeliveryOutboxResponse:
+        db = deps.get_db()
+        try:
+            row = retry_lms_delivery(db, outbox_id)
+            return LmsDeliveryOutboxResponse.from_orm(row)
+        except LmsDeliveryNotFoundError as exc:
+            raise _http_error("lms_delivery_not_found", str(exc)) from exc
+        except LmsDeliveryAlreadyDeliveredError as exc:
+            raise _http_error(
+                "lms_delivery_already_delivered", str(exc)
+            ) from exc
+        finally:
+            db.close()
 
     # ------------------------------------------------------------------
     # POST /sessions/{session_id}/terminate  (internal)

@@ -27,13 +27,26 @@ table.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Final
+import uuid
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 
-from proctoring_engine.models import ExamSession, SessionStatus
+from proctoring_engine.models import (
+    ExamSession,
+    LmsDeliveryOutbox,
+    LmsDeliveryStatus,
+    SessionStatus,
+)
+
+
+#: Target statuses that enqueue a transactional LMS callback outbox row.
+_LMS_NOTIFY_STATUSES: Final[frozenset[SessionStatus]] = frozenset(
+    {SessionStatus.TERMINATED, SessionStatus.COMPLETED}
+)
 
 
 #: Closed transition table.  Keys are the *current* status; values are
@@ -121,12 +134,26 @@ def assert_transition(
         raise InvalidSessionTransition(current, target)
 
 
+def _default_lms_max_attempts() -> int:
+    from os import getenv
+
+    raw = getenv("LMS_DELIVERY_MAX_ATTEMPTS", "")
+    if not raw.strip():
+        return 5
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return 5
+    return parsed if parsed >= 1 else 5
+
+
 def apply_transition(
     exam_session: ExamSession,
     target: SessionStatus,
     *,
     db: Session,
     commit: bool = True,
+    lms_max_attempts: int | None = None,
 ) -> None:
     """Lock ``exam_session`` row, validate transition, update status, and optionally commit.
 
@@ -156,6 +183,44 @@ def apply_transition(
     # attribute already happened to equal ``target``.
     set_committed_value(exam_session, "status", locked_status)
     exam_session.status = target
+
+    # Transactional outbox: stage a PENDING LMS delivery record inside the
+    # same SELECT ... FOR UPDATE transaction so a crash after commit never
+    # drops a TERMINATED/COMPLETED notification (and a rollback drops both).
+    if target in _LMS_NOTIFY_STATUSES:
+        transition_id = uuid.uuid4()
+        now_utc = datetime.now(timezone.utc)
+        db.add(
+            LmsDeliveryOutbox(
+                id=transition_id,
+                exam_session_id=exam_session.id,
+                target_status=target.value,
+                idempotency_key=f"{exam_session.id}:{transition_id}",
+                status=LmsDeliveryStatus.PENDING,
+                attempt_count=0,
+                max_attempts=(
+                    lms_max_attempts
+                    if lms_max_attempts is not None and lms_max_attempts >= 1
+                    else _default_lms_max_attempts()
+                ),
+                next_attempt_at=now_utc,
+                payload={
+                    "transition_id": str(transition_id),
+                    "exam_session_id": str(exam_session.id),
+                    "participant_id": str(exam_session.participant_id),
+                    "lti_issuer": exam_session.lti_issuer,
+                    "lti_context_id": exam_session.lti_context_id,
+                    "exam_reference": exam_session.exam_reference,
+                    "attempt_reference": exam_session.attempt_reference,
+                    "target_status": target.value,
+                    "accumulated_medium_score": float(
+                        exam_session.accumulated_medium_score or 0.0
+                    ),
+                    "occurred_at": now_utc.isoformat(),
+                },
+            )
+        )
+
     if commit:
         db.commit()
 

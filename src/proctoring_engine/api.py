@@ -167,6 +167,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     http_client: httpx.AsyncClient | None = None
     redis_client: object | None = None
     redis_sync_client: object | None = None
+    lms_worker: object | None = None
 
     # ---- Pre-pilot safety guard ----------------------------------------
     # Fail fast before mounting routers if staging/prod runs with the
@@ -331,6 +332,20 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 evidence_store=_evidence_store,
             )
             app.include_router(build_orchestration_router(orch_deps))
+            if orchestration_settings.lms_callback_url:
+                from proctoring_engine.orchestration._lms_delivery import (
+                    HttpLmsDeliveryTransport,
+                    LmsDeliveryWorker,
+                )
+
+                lms_worker = LmsDeliveryWorker(
+                    get_db=_db_session_factory,
+                    transport=HttpLmsDeliveryTransport(
+                        bearer_token=orchestration_settings.lms_callback_bearer_token,
+                    ),
+                    callback_url=orchestration_settings.lms_callback_url,
+                )
+                lms_worker.start()
 
     # ---- Static client bundle ------------------------------------------
     # The browser capture client is built by the Dockerfile's Node.js
@@ -359,6 +374,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        if lms_worker is not None:
+            lms_worker.stop(timeout=5.0)  # type: ignore[attr-defined]
         if http_client is not None:
             await http_client.aclose()
         try:

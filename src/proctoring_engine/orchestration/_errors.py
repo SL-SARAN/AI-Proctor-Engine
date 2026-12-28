@@ -45,6 +45,8 @@ _ERROR_HTTP: dict[str, int] = {
     "admin_user_not_found": 404,
     "self_approval_rejected": 403,
     "role_unauthorized": 403,
+    "lms_delivery_not_found": 404,
+    "lms_delivery_already_delivered": 409,
 }
 
 
