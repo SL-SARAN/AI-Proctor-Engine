@@ -68,6 +68,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from proctoring_engine.metrics import WS_ACTIVE_CONNECTIONS, record_ws_close
 from proctoring_engine.lti.session_token import (
     SessionClaims,
     SessionTokenError,
@@ -385,7 +386,7 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
         # ------------------------------------------------------------------
         token = _extract_token_from_subprotocol(websocket)
         if token is None:
-            await websocket.close(
+            await _close_ws(websocket, 
                 code=WS_CLOSE_AUTH_FAILED,
                 reason="Missing or malformed Sec-WebSocket-Protocol token.",
             )
@@ -396,19 +397,19 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                 token, settings=deps.settings
             )
         except SessionTokenExpired:
-            await websocket.close(
+            await _close_ws(websocket, 
                 code=WS_CLOSE_AUTH_EXPIRED, reason="Token expired."
             )
             return
         except SessionTokenInvalid:
-            await websocket.close(
+            await _close_ws(websocket, 
                 code=WS_CLOSE_AUTH_FAILED, reason="Invalid token."
             )
             return
 
         # Only learner-role tokens may open a telemetry connection.
         if claims.role != AppRole.LEARNER:
-            await websocket.close(
+            await _close_ws(websocket, 
                 code=WS_CLOSE_NOT_LEARNER,
                 reason="Only learner-role tokens may open a telemetry connection.",
             )
@@ -438,7 +439,7 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
             db.close()
 
         if close_code is not None:
-            await websocket.close(code=close_code, reason=close_reason)
+            await _close_ws(websocket, code=close_code, reason=close_reason)
             return
 
         # Resolve PolicySnapshot with NO DB connection held (prevents pool
@@ -469,7 +470,7 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                     claims.session_id,
                     exc,
                 )
-                await websocket.close(
+                await _close_ws(websocket, 
                     code=WS_CLOSE_SESSION_INVALID,
                     reason="Policy configuration not found for session.",
                 )
@@ -484,7 +485,7 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                 "Rejecting duplicate WebSocket connection for session %s.",
                 claims.session_id,
             )
-            await websocket.close(
+            await _close_ws(websocket, 
                 code=WS_CLOSE_SESSION_ALREADY_CONNECTED,
                 reason="Session already has an active WebSocket connection.",
             )
@@ -497,14 +498,14 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
             try:
                 exam_session = _lookup_session(db, claims.session_id)
                 if exam_session is None:
-                    await websocket.close(
+                    await _close_ws(websocket, 
                         code=WS_CLOSE_SESSION_INVALID,
                         reason="Session not found or in terminal state.",
                     )
                     return
 
                 if exam_session.consent_recorded_at is None:
-                    await websocket.close(
+                    await _close_ws(websocket, 
                         code=WS_CLOSE_CONSENT_REQUIRED,
                         reason="Consent has not been recorded for this session.",
                     )
@@ -549,12 +550,12 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                     activated, err_kind = _activate_session(db, exam_session)
                     if not activated:
                         if err_kind == "other_active":
-                            await websocket.close(
+                            await _close_ws(websocket, 
                                 code=WS_CLOSE_SESSION_ALREADY_CONNECTED,
                                 reason="Participant already has another active exam session.",
                             )
                         else:
-                            await websocket.close(
+                            await _close_ws(websocket, 
                                 code=WS_CLOSE_SESSION_INVALID,
                                 reason="Session not found or in terminal state.",
                             )
@@ -569,12 +570,12 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                     activated, err_kind = _activate_session(db, exam_session)
                     if not activated:
                         if err_kind == "other_active":
-                            await websocket.close(
+                            await _close_ws(websocket, 
                                 code=WS_CLOSE_SESSION_ALREADY_CONNECTED,
                                 reason="Participant already has another active exam session.",
                             )
                         else:
-                            await websocket.close(
+                            await _close_ws(websocket, 
                                 code=WS_CLOSE_SESSION_INVALID,
                                 reason="Session not found or in terminal state.",
                             )
@@ -628,7 +629,7 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                     )
 
                     # Close WebSocket with specific close code
-                    await websocket.close(
+                    await _close_ws(websocket, 
                         code=WS_CLOSE_IDENTITY_BACKEND_UNAVAILABLE,
                         reason="Identity backend unavailable and no valid override exists.",
                     )
@@ -785,7 +786,7 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                     await asyncio.to_thread(_load_db_rehydration)
                 )
                 if not still_connectable:
-                    await websocket.close(
+                    await _close_ws(websocket, 
                         code=WS_CLOSE_SESSION_INVALID,
                         reason="Session not found or in terminal state.",
                     )
@@ -907,7 +908,7 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                 # Refresh lease right after startup/activation so handshake
                 # latency does not consume the first heartbeat window.
                 if not await lease_store.renew(claims.session_id, conn_id):
-                    await websocket.close(
+                    await _close_ws(websocket, 
                         code=WS_CLOSE_HEARTBEAT_TIMEOUT,
                         reason="Connection lease expired.",
                     )
@@ -920,6 +921,8 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                     )
                 )
                 await websocket.send_json(ready_msg.to_json_dict())
+                WS_ACTIVE_CONNECTIONS.inc()
+                active_counted = True
                 await _message_loop(
                     websocket=websocket,
                     claims=claims,
@@ -941,6 +944,8 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                     claims.session_id,
                 )
             finally:
+                if locals().get("active_counted"):
+                    WS_ACTIVE_CONNECTIONS.dec()
                 kill_switch_state["closed"] = True
                 # Cancel any pending kill-switch close grace timer.
                 grace_task = kill_switch_state.get("grace_task")
@@ -985,6 +990,14 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
 # Heartbeat loop
 # ---------------------------------------------------------------------------
 
+async def _close_ws(
+    websocket: WebSocket, *, code: int, reason: str = ""
+) -> None:
+    """Record the bounded close code metric and transmit the WS close frame."""
+    record_ws_close(code)
+    await websocket.close(code=code, reason=reason)
+
+
 async def _heartbeat_loop(
     websocket: WebSocket,
     *,
@@ -1007,7 +1020,7 @@ async def _heartbeat_loop(
             if time.monotonic() - heartbeat_state["last_pong_at"] > timeout:
                 logger.warning("Heartbeat pong timeout; closing connection.")
                 try:
-                    await websocket.close(
+                    await _close_ws(websocket, 
                         code=WS_CLOSE_HEARTBEAT_TIMEOUT,
                         reason="Heartbeat timeout.",
                     )
@@ -1027,7 +1040,7 @@ async def _heartbeat_loop(
             except asyncio.TimeoutError:
                 logger.warning("Heartbeat send timeout; closing connection.")
                 try:
-                    await websocket.close(
+                    await _close_ws(websocket, 
                         code=WS_CLOSE_HEARTBEAT_TIMEOUT,
                         reason="Heartbeat timeout.",
                     )
@@ -1145,7 +1158,7 @@ def _start_kill_switch_drain(
                 "Closing WebSocket after kill-switch grace timeout (%.2fs).",
                 close_grace_seconds,
             )
-            await websocket.close(
+            await _close_ws(websocket, 
                 code=WS_CLOSE_SESSION_INVALID,
                 reason="Session terminated.",
             )
@@ -1258,7 +1271,7 @@ async def _message_loop(
         try:
             raw: dict[str, Any] = json.loads(raw_text)
         except json.JSONDecodeError:
-            await websocket.close(
+            await _close_ws(websocket, 
                 code=WS_CLOSE_PROTOCOL_ERROR,
                 reason="Invalid JSON.",
             )
@@ -1276,7 +1289,7 @@ async def _message_loop(
                         "session %s; closing socket.",
                         claims.session_id,
                     )
-                    await websocket.close(
+                    await _close_ws(websocket, 
                         code=WS_CLOSE_HEARTBEAT_TIMEOUT,
                         reason="Connection lease expired.",
                     )
@@ -1292,7 +1305,7 @@ async def _message_loop(
         try:
             message = parse_client_message(raw)
         except EnvelopeValidationError as exc:
-            await websocket.close(
+            await _close_ws(websocket, 
                 code=WS_CLOSE_PROTOCOL_ERROR,
                 reason=str(exc)[:120],  # Truncate for the close frame.
             )
@@ -1300,7 +1313,7 @@ async def _message_loop(
 
         # -- Verify session_id matches the token -----------------------
         if message.session_id != claims.session_id:
-            await websocket.close(
+            await _close_ws(websocket, 
                 code=WS_CLOSE_SESSION_MISMATCH,
                 reason="session_id in message does not match token.",
             )
@@ -1373,7 +1386,7 @@ async def _message_loop(
                         await grace_task
                     except asyncio.CancelledError:
                         pass
-                await websocket.close(
+                await _close_ws(websocket, 
                     code=WS_CLOSE_SESSION_INVALID,
                     reason="Session terminated.",
                 )

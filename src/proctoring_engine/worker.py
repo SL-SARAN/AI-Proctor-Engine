@@ -35,6 +35,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from proctoring_engine.config import Settings, assert_policy_config_safe, get_settings
 from proctoring_engine.database import build_engine
+from proctoring_engine.metrics import is_metrics_authorized, render_metrics
 from proctoring_engine.orchestration._lms_delivery import (
     HttpLmsDeliveryTransport,
     LmsDeliveryTransport,
@@ -79,6 +80,7 @@ class WorkerConfig:
     probe_timeout_seconds: float = 2.0
     lms_callback_url: str | None = None
     lms_callback_bearer_token: str | None = None
+    metrics_auth_token: str | None = None
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "WorkerConfig":
@@ -91,7 +93,29 @@ class WorkerConfig:
             heartbeat_stale_seconds=settings.worker_heartbeat_stale_seconds,
             lms_callback_url=raw_url,
             lms_callback_bearer_token=raw_tok,
+            metrics_auth_token=settings.metrics_auth_token,
         )
+
+
+def _format_raw_http_response(
+    status_code: int,
+    reason: str,
+    payload: bytes,
+    *,
+    content_type: str,
+    include_body: bool = True,
+    extra_headers: tuple[tuple[str, str], ...] = (),
+) -> bytes:
+    header_lines = [
+        f"HTTP/1.1 {status_code} {reason}",
+        f"Content-Type: {content_type}",
+        f"Content-Length: {len(payload)}",
+        "Connection: close",
+    ]
+    for name, value in extra_headers:
+        header_lines.append(f"{name}: {value}")
+    header = ("\r\n".join(header_lines) + "\r\n\r\n").encode("ascii")
+    return header + payload if include_body else header
 
 
 def _format_http_response(
@@ -100,16 +124,17 @@ def _format_http_response(
     body: dict[str, Any],
     *,
     include_body: bool = True,
+    extra_headers: tuple[tuple[str, str], ...] = (),
 ) -> bytes:
     payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
-    header = (
-        f"HTTP/1.1 {status_code} {reason}\r\n"
-        "Content-Type: application/json\r\n"
-        f"Content-Length: {len(payload)}\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-    ).encode("ascii")
-    return header + payload if include_body else header
+    return _format_raw_http_response(
+        status_code,
+        reason,
+        payload,
+        content_type="application/json",
+        include_body=include_body,
+        extra_headers=extra_headers,
+    )
 
 
 def _default_db_check(engine: Engine) -> bool:
@@ -181,7 +206,7 @@ class WorkerRunner:
         if sockets:
             self.bound_port = int(sockets[0].getsockname()[1])
         logger.info(
-            "Worker health server listening on %s:%s (/healthz, /readyz).",
+            "Worker health server listening on %s:%s (/healthz, /readyz, /metrics).",
             self._config.health_host,
             self.bound_port if self.bound_port is not None else self._config.health_port,
         )
@@ -277,6 +302,38 @@ class WorkerRunner:
             path = raw_path.split("?", 1)[0]
             include_body = method != "HEAD"
 
+            # Read bounded request headers so /metrics can enforce optional Bearer auth.
+            authorization: str | None = None
+            headers_complete = False
+            for _ in range(64):
+                try:
+                    hline = await asyncio.wait_for(reader.readline(), timeout=2.0)
+                except ValueError:
+                    resp = _format_http_response(
+                        400, "Bad Request", {"status": "bad_request"}
+                    )
+                    writer.write(resp)
+                    await asyncio.wait_for(writer.drain(), timeout=1.0)
+                    return
+                if not hline or hline in (b"\r\n", b"\n"):
+                    headers_complete = True
+                    break
+                decoded = hline.decode("latin-1").strip()
+                name, sep, value = decoded.partition(":")
+                if sep and name.strip().lower() == "authorization":
+                    authorization = value.strip()
+
+            if not headers_complete:
+                resp = _format_http_response(
+                    431,
+                    "Request Header Fields Too Large",
+                    {"status": "request_header_fields_too_large"},
+                    include_body=include_body,
+                )
+                writer.write(resp)
+                await asyncio.wait_for(writer.drain(), timeout=1.0)
+                return
+
             if method not in ("GET", "HEAD"):
                 resp = _format_http_response(
                     405, "Method Not Allowed", {"status": "method_not_allowed"}
@@ -297,6 +354,26 @@ class WorkerRunner:
                 resp = _format_http_response(
                     code, reason, body, include_body=include_body
                 )
+            elif path == "/metrics":
+                if not is_metrics_authorized(
+                    authorization, self._config.metrics_auth_token
+                ):
+                    resp = _format_http_response(
+                        401,
+                        "Unauthorized",
+                        {"status": "unauthorized"},
+                        include_body=include_body,
+                        extra_headers=(("WWW-Authenticate", "Bearer"),),
+                    )
+                else:
+                    payload, content_type = render_metrics()
+                    resp = _format_raw_http_response(
+                        200,
+                        "OK",
+                        payload,
+                        content_type=content_type,
+                        include_body=include_body,
+                    )
             else:
                 resp = _format_http_response(
                     404, "Not Found", {"status": "not_found"}, include_body=include_body

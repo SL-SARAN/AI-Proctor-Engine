@@ -33,7 +33,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator, Callable
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
@@ -42,6 +42,7 @@ from proctoring_engine.config import (
     get_settings,
     is_non_dev_env,
 )
+from proctoring_engine.metrics import is_metrics_authorized, render_metrics
 from proctoring_engine.evidence import (
     EvidenceStore,
     EvidenceStoreSettings,
@@ -436,3 +437,19 @@ def healthcheck() -> dict[str, str]:
     """Liveness endpoint that does not expose database credentials or state."""
 
     return {"status": "ok", "environment": get_settings().app_env}
+
+
+@app.get("/metrics", tags=["operations"])
+def metrics_endpoint(
+    authorization: str | None = Header(default=None),
+) -> Response:
+    """Expose Prometheus telemetry in text/plain 0.0.4 format."""
+    if not is_metrics_authorized(authorization, get_settings().metrics_auth_token):
+        return Response(
+            content='{"detail":"Unauthorized"}',
+            status_code=401,
+            media_type="application/json",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    payload, content_type = render_metrics()
+    return Response(content=payload, media_type=content_type)

@@ -30,6 +30,7 @@ class Settings:
     worker_drain_timeout_seconds: float = 25.0
     worker_heartbeat_stale_seconds: float = 30.0
     redis_url: str | None = None
+    metrics_auth_token: str | None = None
 
 
 def _parse_int(
@@ -128,4 +129,5 @@ def get_settings() -> Settings:
             default=30.0,
         ),
         redis_url=(getenv("REDIS_URL") or "").strip() or None,
+        metrics_auth_token=(getenv("METRICS_AUTH_TOKEN") or "").strip() or None,
     )

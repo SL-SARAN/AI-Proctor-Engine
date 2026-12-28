@@ -33,6 +33,8 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from proctoring_engine.metrics import record_lms_delivery
+
 from proctoring_engine.models import (
     DeliveryStatus,
     LmsDeliveryOutbox,
@@ -248,6 +250,7 @@ def process_due_lms_deliveries(
                 or "exceeded max_attempts after worker crash or lease expiry"
             )[:1024]
             ex_row.updated_at = claim_now
+        reaped_dead_letters = len(exhausted_rows)
 
         rows = (
             db_claim.execute(
@@ -288,6 +291,8 @@ def process_due_lms_deliveries(
                 )
             )
         db_claim.commit()
+        for _ in range(reaped_dead_letters):
+            record_lms_delivery("dead_letter")
     except Exception:
         db_claim.rollback()
         raise
@@ -369,6 +374,7 @@ def process_due_lms_deliveries(
                 row.status = LmsDeliveryStatus.DELIVERED
                 row.delivered_at = finish_now
                 row.last_error = None
+                outcome_label = "delivered"
                 _record_termination_lms_event(
                     db_done,
                     exam_session_id=item.exam_session_id,
@@ -382,9 +388,11 @@ def process_due_lms_deliveries(
                 row.last_error = (response.error or "delivery failed")[:1024]
                 if row.attempt_count >= row.max_attempts:
                     row.status = LmsDeliveryStatus.DEAD_LETTER
+                    outcome_label = "dead_letter"
                     detail = f"dead_letter: {row.last_error}"
                 else:
                     row.status = LmsDeliveryStatus.FAILED_RETRYING
+                    outcome_label = "failed_retrying"
                     delay = min(
                         max_backoff_seconds,
                         base_backoff_seconds * (2 ** max(0, row.attempt_count - 1)),
@@ -401,6 +409,7 @@ def process_due_lms_deliveries(
                     occurred_at=finish_now,
                 )
             db_done.commit()
+            record_lms_delivery(outcome_label)
         except Exception:
             db_done.rollback()
             logger.exception(

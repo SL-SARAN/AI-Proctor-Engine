@@ -28,6 +28,10 @@ spec:
       labels:
         app.kubernetes.io/name: ai-proctoring-engine
         app.kubernetes.io/component: api
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "8000"
     spec:
       # Spread pods across zones to keep WebSocket sessions alive through
       # a single zone failure. antiAffinity prefers not to co-locate.

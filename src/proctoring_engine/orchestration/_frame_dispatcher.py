@@ -82,6 +82,13 @@ from proctoring_engine.fusion.aggregator import (
     SessionContext,
 )
 from proctoring_engine.fusion.state_store import AggregatorStateStore
+from proctoring_engine.metrics import (
+    record_flag_emitted,
+    record_frame_processed,
+    record_inference_duration,
+    register_flag_queue,
+    unregister_flag_queue,
+)
 from proctoring_engine.inference._types import (
     BrowserEventResult,
     ConfidenceInterval,
@@ -317,6 +324,7 @@ class FrameDispatcher:
         # Flag decision queue (drained by the persistence layer in
         # turn 9b — this turn only emits to it).
         self.flag_decisions: queue.Queue[PersistedFlag] = queue.Queue()
+        register_flag_queue(self.flag_decisions)
 
         # Lifecycle
         self._stop_event = threading.Event()
@@ -363,6 +371,7 @@ class FrameDispatcher:
         if self._thread is not None:
             self._thread.join(timeout=timeout)
             self._thread = None
+        unregister_flag_queue(self.flag_decisions)
         self._close_runners()
 
     @property
@@ -550,6 +559,7 @@ class FrameDispatcher:
         decisions = self.aggregator.process_face_presence(
             result, telemetry_event_id=telemetry_event_id
         )
+        record_frame_processed("face_presence")
         self._emit(decisions)
 
     def _dispatch_heavy_frame(
@@ -586,12 +596,15 @@ class FrameDispatcher:
             or decision.should_run(InferenceModality.LIVENESS)
         ):
             landmarker = self._ensure_face_landmarker()
+            t0 = time.perf_counter()
             try:
                 landmarker_result = landmarker.run(frame)
             except Exception:
                 logger.exception("FaceLandmarkerRunner.run failed.")
                 self._error_count += 1
                 landmarker_result = None
+            else:
+                record_inference_duration("head_pose_gaze", time.perf_counter() - t0)
 
         if decision.should_run(InferenceModality.HEAD_POSE_GAZE) and landmarker_result is not None:
             decisions = self.aggregator.process_gaze(
@@ -603,12 +616,15 @@ class FrameDispatcher:
 
         if decision.should_run(InferenceModality.OBJECT_DETECTION):
             detector = self._ensure_object_detector()
+            t0 = time.perf_counter()
             try:
                 detections = detector.run(frame)
             except Exception:
                 logger.exception("ObjectDetectorRunner.run failed.")
                 self._error_count += 1
                 detections = []
+            else:
+                record_inference_duration("object_detection", time.perf_counter() - t0)
             for det in detections:
                 decisions = self.aggregator.process_object_detection(
                     det,
@@ -634,6 +650,7 @@ class FrameDispatcher:
             ):
                 face_rgb = _extract_face_crop_for_identity(frame, landmarker_result)
                 if face_rgb is not None:
+                    t0 = time.perf_counter()
                     try:
                         identity_result = identity_runner.run(
                             face_rgb,
@@ -644,6 +661,7 @@ class FrameDispatcher:
                         logger.exception("IdentityMatchRunner.run failed.")
                         self._error_count += 1
                     else:
+                        record_inference_duration("identity_match", time.perf_counter() - t0)
                         decisions = self.aggregator.process_identity_match(
                             identity_result, telemetry_event_id=telemetry_event_id
                         )
@@ -658,6 +676,7 @@ class FrameDispatcher:
             if bbox_xyxy is None:
                 return
 
+            t0 = time.perf_counter()
             try:
                 liveness_result = self._liveness_runner.run(
                     frame.array,
@@ -668,6 +687,8 @@ class FrameDispatcher:
                 logger.exception("LivenessRunner.run failed.")
                 self._error_count += 1
                 return
+            else:
+                record_inference_duration("liveness", time.perf_counter() - t0)
 
             decisions = self.aggregator.process_liveness(
                 liveness_result, telemetry_event_id=telemetry_event_id
@@ -721,13 +742,16 @@ class FrameDispatcher:
             self._error_count += 1
             return
 
+        vad_runner = self._ensure_audio_vad()
+        t0 = time.perf_counter()
         try:
-            vad_runner = self._ensure_audio_vad()
             audio_result = vad_runner.run(frames, rms_db=rms_db)
         except Exception:
             logger.exception("AudioVadRunner.run failed.")
             self._error_count += 1
             return
+        else:
+            record_inference_duration("audio_vad", time.perf_counter() - t0)
 
         # If the chunk was silence, skip dispatching.
         if audio_result.event_type == EVENT_SILENCE:
@@ -756,6 +780,7 @@ class FrameDispatcher:
         decisions = self.aggregator.process_browser_event(
             result, telemetry_event_id=telemetry_event_id
         )
+        record_frame_processed("browser_event")
         self._emit(decisions)
 
     # -----------------------------------------------------------------
@@ -814,6 +839,7 @@ class FrameDispatcher:
             self.flag_decisions.put(
                 PersistedFlag(decision=decision, contributing_events=tuple(events))
             )
+            record_flag_emitted(decision.rule_code)
 
 
 

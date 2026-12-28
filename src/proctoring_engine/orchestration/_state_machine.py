@@ -28,11 +28,14 @@ table.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import time
 from typing import Final
 import uuid
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+
+from proctoring_engine.metrics import record_session_transition
 from sqlalchemy.orm.attributes import set_committed_value
 
 from proctoring_engine.models import (
@@ -171,58 +174,68 @@ def apply_transition(
     transaction before calling ``db.commit()``.
     """
 
-    with db.no_autoflush:
-        locked_status = db.execute(
-            select(ExamSession.status)
-            .where(ExamSession.id == exam_session.id)
-            .with_for_update()
-        ).scalar_one()
-    assert_transition(locked_status, target)
-    # Sync committed_state to the locked DB value before assigning target so
-    # SQLAlchemy always emits the UPDATE even when the stale in-memory ORM
-    # attribute already happened to equal ``target``.
-    set_committed_value(exam_session, "status", locked_status)
-    exam_session.status = target
+    t0 = time.perf_counter()
+    succeeded = False
+    try:
+        with db.no_autoflush:
+            locked_status = db.execute(
+                select(ExamSession.status)
+                .where(ExamSession.id == exam_session.id)
+                .with_for_update()
+            ).scalar_one()
+        assert_transition(locked_status, target)
+        # Sync committed_state to the locked DB value before assigning target so
+        # SQLAlchemy always emits the UPDATE even when the stale in-memory ORM
+        # attribute already happened to equal ``target``.
+        set_committed_value(exam_session, "status", locked_status)
+        exam_session.status = target
 
-    # Transactional outbox: stage a PENDING LMS delivery record inside the
-    # same SELECT ... FOR UPDATE transaction so a crash after commit never
-    # drops a TERMINATED/COMPLETED notification (and a rollback drops both).
-    if target in _LMS_NOTIFY_STATUSES:
-        transition_id = uuid.uuid4()
-        now_utc = datetime.now(timezone.utc)
-        db.add(
-            LmsDeliveryOutbox(
-                id=transition_id,
-                exam_session_id=exam_session.id,
-                target_status=target.value,
-                idempotency_key=f"{exam_session.id}:{transition_id}",
-                status=LmsDeliveryStatus.PENDING,
-                attempt_count=0,
-                max_attempts=(
-                    lms_max_attempts
-                    if lms_max_attempts is not None and lms_max_attempts >= 1
-                    else _default_lms_max_attempts()
-                ),
-                next_attempt_at=now_utc,
-                payload={
-                    "transition_id": str(transition_id),
-                    "exam_session_id": str(exam_session.id),
-                    "participant_id": str(exam_session.participant_id),
-                    "lti_issuer": exam_session.lti_issuer,
-                    "lti_context_id": exam_session.lti_context_id,
-                    "exam_reference": exam_session.exam_reference,
-                    "attempt_reference": exam_session.attempt_reference,
-                    "target_status": target.value,
-                    "accumulated_medium_score": float(
-                        exam_session.accumulated_medium_score or 0.0
+        # Transactional outbox: stage a PENDING LMS delivery record inside the
+        # same SELECT ... FOR UPDATE transaction so a crash after commit never
+        # drops a TERMINATED/COMPLETED notification (and a rollback drops both).
+        if target in _LMS_NOTIFY_STATUSES:
+            transition_id = uuid.uuid4()
+            now_utc = datetime.now(timezone.utc)
+            db.add(
+                LmsDeliveryOutbox(
+                    id=transition_id,
+                    exam_session_id=exam_session.id,
+                    target_status=target.value,
+                    idempotency_key=f"{exam_session.id}:{transition_id}",
+                    status=LmsDeliveryStatus.PENDING,
+                    attempt_count=0,
+                    max_attempts=(
+                        lms_max_attempts
+                        if lms_max_attempts is not None and lms_max_attempts >= 1
+                        else _default_lms_max_attempts()
                     ),
-                    "occurred_at": now_utc.isoformat(),
-                },
+                    next_attempt_at=now_utc,
+                    payload={
+                        "transition_id": str(transition_id),
+                        "exam_session_id": str(exam_session.id),
+                        "participant_id": str(exam_session.participant_id),
+                        "lti_issuer": exam_session.lti_issuer,
+                        "lti_context_id": exam_session.lti_context_id,
+                        "exam_reference": exam_session.exam_reference,
+                        "attempt_reference": exam_session.attempt_reference,
+                        "target_status": target.value,
+                        "accumulated_medium_score": float(
+                            exam_session.accumulated_medium_score or 0.0
+                        ),
+                        "occurred_at": now_utc.isoformat(),
+                    },
+                )
             )
-        )
 
-    if commit:
-        db.commit()
+        if commit:
+            db.commit()
+        succeeded = True
+    finally:
+        record_session_transition(
+            target.value,
+            time.perf_counter() - t0,
+            succeeded=succeeded,
+        )
 
 
 def allowed_targets(current: SessionStatus) -> frozenset[SessionStatus]:

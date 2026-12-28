@@ -459,3 +459,39 @@ def test_retention_cronjob_manifest_hardening_and_network_policy() -> None:
         if any(p.get("port") == 443 and p.get("protocol") == "TCP" for p in rule.get("ports", []))
     )
     assert any("ipBlock" in target for target in https_rule.get("to", []))
+
+
+def test_prometheus_scrape_annotations_and_network_policy() -> None:
+    indexed = _index_resources(_load_all_manifests())
+    expected = (
+        ("proctoring-engine-api", "8000", 8000),
+        ("proctoring-engine-worker", "8081", 8081),
+    )
+    for name, port_str, port_int in expected:
+        dep = indexed[("Deployment", name)]
+        ann = dep["spec"]["template"]["metadata"]["annotations"]
+        assert ann["prometheus.io/scrape"] == "true"
+        assert ann["prometheus.io/path"] == "/metrics"
+        assert ann["prometheus.io/port"] == port_str
+        declared_ports = {
+            p["containerPort"]
+            for p in dep["spec"]["template"]["spec"]["containers"][0]["ports"]
+        }
+        assert port_int in declared_ports
+
+        np = indexed[("NetworkPolicy", name)]
+        assert any(
+            any(
+                "namespaceSelector" in src
+                and src["namespaceSelector"].get("matchLabels", {}).get(
+                    "kubernetes.io/metadata.name"
+                )
+                == "monitoring"
+                for src in rule.get("from", [])
+            )
+            and any(
+                p.get("port") == port_int and p.get("protocol") == "TCP"
+                for p in rule.get("ports", [])
+            )
+            for rule in np["spec"]["ingress"]
+        ), f"{name} NetworkPolicy missing monitoring scrape ingress on TCP {port_int}"

@@ -27,6 +27,10 @@ spec:
       labels:
         app.kubernetes.io/name: ai-proctoring-engine
         app.kubernetes.io/component: worker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "8081"
     spec:
       terminationGracePeriodSeconds: 30
       topologySpreadConstraints:
