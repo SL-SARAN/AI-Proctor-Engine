@@ -42,6 +42,7 @@ WORKDIR /build
 RUN apt-get update \
     && apt-get install --no-install-recommends -y \
         build-essential \
+        git \
         libpq-dev \
     && rm -rf /var/lib/apt/lists/*
 
@@ -62,14 +63,16 @@ COPY src ./src
 RUN pip install --upgrade "pip==25.0.1" \
     # The naive pip install .[dev] breaks because face_recognition's upstream
     # metadata pulls the broken PyPI models package. The fix (verified end-to-end):
+    # Every package must use --prefix=/install so COPY --from=builder /install /usr/local
+    # brings face_recognition, dlib-bin, and the models fork into the runtime stage.
     # 1. Install face_recognition without dependencies (blocks the bad PyPI fetch).
-    && pip install face_recognition==1.3.0 --no-deps \
+    && pip install --prefix=/install face_recognition==1.3.0 --no-deps \
     # 2. Install the real dependencies explicitly.
-    && pip install "click>=6.0" numpy "Pillow>=10.4,<12" \
+    && pip install --prefix=/install "click>=6.0" numpy "Pillow>=10.4,<12" \
     # 3. Install dlib prebuilt wheel.
-    && pip install dlib-bin \
+    && pip install --prefix=/install dlib-bin \
     # 4. Install the maintained fork of face_recognition_models pinned to commit.
-    && pip install "git+https://github.com/jucasansao/face_recognition_models.git@35fd7aea15bfa1aa35532b102f7b408ab238b03d" \
+    && pip install --prefix=/install "git+https://github.com/jucasansao/face_recognition_models.git@35fd7aea15bfa1aa35532b102f7b408ab238b03d" \
     # 5. Install the proctoring engine.
     && pip install --prefix=/install ".[dev]"
     # Note: `pip check` will report phantom warnings that dlib and

@@ -226,6 +226,19 @@ jobs:
         # here — this is a one-shot smoke test, not a release pipeline.
         run: docker build --tag proctoring-engine:ci-smoke --load .
 
+      - name: Verify face_recognition works in runtime image
+        # Guards against builder-stage installs missing --prefix=/install
+        # and failing to copy into the final runtime stage.
+        run: |
+          docker run --rm proctoring-engine:ci-smoke python -c "
+          import face_recognition
+          import numpy as np
+          img = np.zeros((100, 100, 3), dtype=np.uint8)
+          result = face_recognition.face_locations(img)
+          assert result == [], f'empty image must produce empty locations, got {result!r}'
+          print('runtime face_recognition OK:', result)
+          "
+
   client:
     name: Client tests + build
     runs-on: ubuntu-latest
