@@ -6,8 +6,9 @@
 #   - the worker can be reached from the API pods only.
 #
 # Outbound:
-#   - DNS (kube-dns) on UDP 53.
+#   - DNS (kube-dns) on UDP/TCP 53.
 #   - PostgreSQL (managed service, in the same VPC) on TCP 5432.
+#   - Redis (in-cluster proctoring-redis pods) on TCP 6379.
 #   - HTTPS to the LTI platform's JWKS endpoint.
 #   - HTTPS to the S3 / R2 endpoint.
 #   - HTTPS to the LMS termination-callback endpoint.
@@ -51,6 +52,16 @@ spec:
       ports:
         - port: 5432
           protocol: TCP
+    # Redis (in-cluster proctoring-redis pods). If using managed Redis
+    # (ElastiCache / Memorystore), replace with an ipBlock for its subnet.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ai-proctoring-engine
+              app.kubernetes.io/component: redis
+      ports:
+        - port: 6379
+          protocol: TCP
     # R2 (Cloudflare's egress IP block is broad; allow the *.r2.cloudflarestorage.com
     # and *.cloudflare.com hosts explicitly via DNS names, not CIDRs).
     - to:
@@ -93,12 +104,21 @@ spec:
           protocol: UDP
         - port: 53
           protocol: TCP
+    # PostgreSQL (managed; IP block in the cluster's VPC).
     - to:
         - ipBlock:
             cidr: 10.0.0.0/16
       ports:
         - port: 5432
           protocol: TCP
+    # Redis (in-cluster proctoring-redis pods). If using managed Redis
+    # (ElastiCache / Memorystore), replace with an ipBlock for its subnet.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ai-proctoring-engine
+              app.kubernetes.io/component: redis
+      ports:
         - port: 6379
           protocol: TCP
     - to:
@@ -106,3 +126,31 @@ spec:
       ports:
         - port: 443
           protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: proctoring-redis
+  namespace: proctoring-engine
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ai-proctoring-engine
+      app.kubernetes.io/component: redis
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ai-proctoring-engine
+              app.kubernetes.io/component: api
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ai-proctoring-engine
+              app.kubernetes.io/component: worker
+      ports:
+        - port: 6379
+          protocol: TCP
+  egress: []

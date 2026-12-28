@@ -7,23 +7,68 @@ metadata:
   namespace: proctoring-engine
 data:
   # The runtime environment. "production" gates the schema-initialization
-  # fast path (no `Base.metadata.create_all`, only Alembic).
+  # fast path (no `Base.metadata.create_all`, only Alembic) and activates
+  # the boot guard forbidding USE_HARDCODED_POLICY=true.
   APP_ENV: "production"
-  # The async worker concurrency per pod. Tuned to leave headroom for
-  # the FastAPI process running alongside in the same pod.
-  WORKER_CONCURRENCY: "4"
+  # Must be "false" in staging/production so API and worker pods load live
+  # PolicyConfig rows from PostgreSQL/Redis instead of default_hardcoded().
+  USE_HARDCODED_POLICY: "false"
+
+  # Multi-replica shared state backend (LTI OIDC state/nonce, WebSocket
+  # leases, SessionAggregator snapshots, and PolicyConfig cache).
+  # Note: the application reads LTI_STATE_STORE_BACKEND (not STATE_STORE_BACKEND).
+  LTI_STATE_STORE_BACKEND: "redis"
+  # In-cluster Redis Service defined in k8s/12-redis.yaml. If Redis AUTH
+  # is enabled in production, move REDIS_URL into k8s/02-secret.yaml instead.
+  REDIS_URL: "redis://proctoring-redis:6379/0"
+
+  # LTI 1.3 tool registration and session-token configuration.
+  LTI_TOOL_CLIENT_ID: "proctoring-engine-prod"
+  LTI_LAUNCH_URL: "https://proctoring.example.edu/lti/launch"
+  LTI_OIDC_DISCOVERY_URL: ""
+  LTI_OIDC_JWKS_URL: ""
+  LTI_AUDIENCE_OVERRIDE: ""
+  LTI_STATE_STORE_TTL_SECONDS: "600"
+  OIDC_HTTP_TIMEOUT_SECONDS: "5"
+  SESSION_TOKEN_TTL_SECONDS: "14400"
+  SESSION_TOKEN_ISSUER: "proctoring-engine"
+  SESSION_TOKEN_AUDIENCE: "proctoring-client"
+  # Browser redirect targets issued by POST /lti/launch.
+  EXAM_CLIENT_URL: "https://proctoring.example.edu/exam"
+  ADMIN_SURFACE_URL: "https://proctoring.example.edu/admin"
+
+  # Outbound LMS callback delivery worker (transactional outbox).
+  # Bearer credential lives in k8s/02-secret.yaml (LMS_CALLBACK_BEARER_TOKEN).
+  LMS_CALLBACK_URL: "https://lms.example.edu/api/proctoring/callbacks"
+  LMS_DELIVERY_MAX_ATTEMPTS: "5"
+
+  # Standalone worker health probe and shutdown drain configuration.
+  WORKER_HEALTH_HOST: "0.0.0.0"
+  WORKER_HEALTH_PORT: "8081"
+  WORKER_DRAIN_TIMEOUT_SECONDS: "25"
+  WORKER_HEARTBEAT_STALE_SECONDS: "30"
+
   # Object storage backend. Cloudflare R2 in production (zero egress
   # fees for evidence-clip traffic). The endpoint URL and keys live in
   # the Secret, not here.
   S3_BUCKET: "proctoring-evidence"
   S3_REGION: "auto"
-  # Retention period. Generic per the spec; configure for your
-  # jurisdiction. 30 days is a conservative default that does not
-  # bake any specific law into the system.
+  S3_CONNECT_TIMEOUT_SECONDS: "5"
+  S3_READ_TIMEOUT_SECONDS: "30"
+  # Retention horizon stamped onto EvidenceArtifact.retention_expires_at
+  # when the seal request omits one explicitly (30 days = 2592000s).
+  ORCHESTRATION_RETENTION_DEFAULT_SECONDS: "2592000"
+
+  # Server-side ML model artifact paths (mount or bake into the container image).
+  # Note: LIVENESS_MODEL_PATH points to a directory containing MiniFASNetV2.onnx.
+  MP_FACE_DETECTOR_BUNDLE: "/models/blaze_face_short_range.tflite"
+  MP_FACE_LANDMARKER_BUNDLE: "/models/face_landmarker.task"
+  YOLO_WEIGHTS_PATH: "/models/yolov8n.pt"
+  LIVENESS_MODEL_PATH: "/models/minifasnet"
+
+  # Reserved / reference keys (documented in docs/DEPLOYMENT.md; not yet
+  # consumed directly by src/proctoring_engine runtime loaders).
+  WORKER_CONCURRENCY: "4"
   EVIDENCE_RETENTION_DAYS: "30"
-  # The LTI 1.3 platform issuer we trust. In a multi-tenant deployment
-  # this is a comma-separated list.
   LTI_ALLOWED_ISSUERS: "https://lms.example.edu"
-  # Policy snapshot reference. The session creation endpoint looks up
-  # the active PolicyConfig by name; pinning it here as the default.
   POLICY_CONFIG_NAME: "default_v1"
