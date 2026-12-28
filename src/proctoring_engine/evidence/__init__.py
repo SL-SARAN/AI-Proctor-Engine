@@ -50,6 +50,20 @@ from proctoring_engine.evidence._protocol import (
     EvidenceStoreError,
 )
 
+# KMS envelope encryption
+from proctoring_engine.evidence._kms import (
+    Boto3KmsProvider,
+    ENVELOPE_MAGIC,
+    ENVELOPE_VERSION,
+    GeneratedDataKey,
+    KmsProvider,
+    LocalDeterministicKmsProvider,
+    build_encryption_context,
+    decrypt_envelope,
+    encrypt_envelope,
+    is_encrypted_envelope,
+)
+
 # S3 implementation
 from proctoring_engine.evidence._s3 import (
     InMemoryEvidenceStore,
@@ -95,6 +109,17 @@ __all__ = [
     # S3 implementation
     "S3EvidenceStore",
     "InMemoryEvidenceStore",
+    # KMS envelope encryption
+    "Boto3KmsProvider",
+    "ENVELOPE_MAGIC",
+    "ENVELOPE_VERSION",
+    "GeneratedDataKey",
+    "KmsProvider",
+    "LocalDeterministicKmsProvider",
+    "build_encryption_context",
+    "decrypt_envelope",
+    "encrypt_envelope",
+    "is_encrypted_envelope",
     # Storage keys
     "build_storage_key",
     "parse_storage_key",

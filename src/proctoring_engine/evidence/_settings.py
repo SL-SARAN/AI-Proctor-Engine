@@ -15,6 +15,8 @@ import os
 from dataclasses import dataclass
 from typing import Final
 
+from proctoring_engine.config import is_non_dev_env
+
 
 @dataclass(frozen=True, slots=True)
 class EvidenceStoreSettings:
@@ -50,6 +52,9 @@ class EvidenceStoreSettings:
     region: str = "auto"
     connect_timeout_seconds: float = 5.0
     read_timeout_seconds: float = 30.0
+    kms_key_id: str | None = None
+    kms_region: str | None = None
+    kms_endpoint_url: str | None = None
 
 
 # Environment variable names (kept as module constants for testability)
@@ -60,6 +65,9 @@ _S3_BUCKET: Final[str] = "S3_BUCKET"
 _S3_REGION: Final[str] = "S3_REGION"
 _S3_CONNECT_TIMEOUT_SECONDS: Final[str] = "S3_CONNECT_TIMEOUT_SECONDS"
 _S3_READ_TIMEOUT_SECONDS: Final[str] = "S3_READ_TIMEOUT_SECONDS"
+_KMS_KEY_ID: Final[str] = "KMS_KEY_ID"
+_KMS_REGION: Final[str] = "KMS_REGION"
+_KMS_ENDPOINT_URL: Final[str] = "KMS_ENDPOINT_URL"
 
 
 def get_evidence_store_settings() -> EvidenceStoreSettings:
@@ -118,6 +126,17 @@ def get_evidence_store_settings() -> EvidenceStoreSettings:
             f"{_S3_READ_TIMEOUT_SECONDS} must be positive, got {read_timeout}"
         )
 
+    kms_key_id = (os.environ.get(_KMS_KEY_ID) or "").strip() or None
+    kms_region = (os.environ.get(_KMS_REGION) or "").strip() or None
+    kms_endpoint_url = (os.environ.get(_KMS_ENDPOINT_URL) or "").strip() or None
+
+    app_env = os.environ.get("APP_ENV", "development")
+    if is_non_dev_env(app_env) and not kms_key_id:
+        raise ValueError(
+            f"{_KMS_KEY_ID} environment variable is required when "
+            f"APP_ENV={app_env!r}; refusing unencrypted evidence storage."
+        )
+
     return EvidenceStoreSettings(
         endpoint_url=endpoint_url,
         access_key=access_key,
@@ -126,4 +145,7 @@ def get_evidence_store_settings() -> EvidenceStoreSettings:
         region=region,
         connect_timeout_seconds=connect_timeout,
         read_timeout_seconds=read_timeout,
+        kms_key_id=kms_key_id,
+        kms_region=kms_region,
+        kms_endpoint_url=kms_endpoint_url,
     )

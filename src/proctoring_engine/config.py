@@ -12,6 +12,11 @@ from dotenv import load_dotenv
 _NON_DEV_ENVS: frozenset[str] = frozenset({"staging", "prod", "production"})
 
 
+def is_non_dev_env(app_env: str) -> bool:
+    """Return ``True`` when ``app_env`` denotes a staging or production tier."""
+    return app_env.strip().lower() in _NON_DEV_ENVS
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Configuration required by the service and schema tooling."""
@@ -75,10 +80,7 @@ def _parse_bool(name: str, raw: str | None, *, default: bool) -> bool:
 
 def assert_policy_config_safe(settings: Settings) -> None:
     """Fail fast at startup if hardcoded policy is active in staging/prod."""
-    if (
-        settings.app_env.strip().lower() in _NON_DEV_ENVS
-        and settings.use_hardcoded_policy
-    ):
+    if is_non_dev_env(settings.app_env) and settings.use_hardcoded_policy:
         raise RuntimeError(
             f"USE_HARDCODED_POLICY=true is forbidden when "
             f"APP_ENV={settings.app_env!r}. Disable USE_HARDCODED_POLICY and "

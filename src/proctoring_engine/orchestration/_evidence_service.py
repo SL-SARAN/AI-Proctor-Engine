@@ -226,6 +226,7 @@ def seal_evidence_for_flag(
         capture_started_at=seal.capture_started_at,
         capture_ended_at=seal.capture_ended_at,
         retention_expires_at=seal.retention_expires_at,
+        encryption_key_reference=seal.encryption_key_reference,
     )
     db.add(artifact)
     try:

@@ -84,6 +84,7 @@ class SealEvidenceResult:
     capture_ended_at: datetime | None
     retention_expires_at: datetime
     artifact_type: str
+    encryption_key_reference: str | None = None
 
     def to_orm_kwargs(self, flag_id: uuid.UUID) -> dict[str, Any]:
         """Convert to kwargs suitable for ``EvidenceArtifact(**kwargs)``.
@@ -101,6 +102,7 @@ class SealEvidenceResult:
             "capture_started_at": self.capture_started_at,
             "capture_ended_at": self.capture_ended_at,
             "retention_expires_at": self.retention_expires_at,
+            "encryption_key_reference": self.encryption_key_reference,
         }
 
     def _artifact_type_to_kind(self) -> str:
@@ -171,9 +173,16 @@ def seal_evidence(
     content_sha256 = compute_sha256(request.blob)
     byte_size = len(request.blob)
 
-    # Upload the blob.
+    # Upload the blob (capturing the concrete KMS key ID per upload when
+    # supported so concurrent requests stay thread-safe across key rotation).
+    encryption_key_reference: str | None = None
     try:
-        store.upload(storage_key, request.blob)
+        upload_with_key_id = getattr(store, "upload_with_key_id", None)
+        if callable(upload_with_key_id):
+            encryption_key_reference = upload_with_key_id(storage_key, request.blob)
+        else:
+            store.upload(storage_key, request.blob)
+            encryption_key_reference = getattr(store, "encryption_key_reference", None)
     except EvidenceStoreError as exc:
         raise EvidenceSealError(f"Failed to upload evidence: {exc}") from exc
 
@@ -205,4 +214,5 @@ def seal_evidence(
         capture_ended_at=request.capture_ended_at,
         retention_expires_at=request.retention_expires_at,
         artifact_type=request.artifact_type,
+        encryption_key_reference=encryption_key_reference,
     )

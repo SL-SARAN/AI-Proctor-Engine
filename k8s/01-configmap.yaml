@@ -55,6 +55,12 @@ data:
   S3_REGION: "auto"
   S3_CONNECT_TIMEOUT_SECONDS: "5"
   S3_READ_TIMEOUT_SECONDS: "30"
+  # KMS envelope encryption (AES-256-GCM + GenerateDataKey / Decrypt).
+  # Required in staging/production; API, worker, and retention fail closed if unset.
+  KMS_KEY_ID: "alias/proctoring-evidence-prod"
+  KMS_REGION: "us-east-1"
+  # Optional custom KMS endpoint (LocalStack / MinIO KMS testing). Leave empty for AWS KMS.
+  KMS_ENDPOINT_URL: ""
   # Retention horizon stamped onto EvidenceArtifact.retention_expires_at
   # when the seal request omits one explicitly (30 days = 2592000s).
   ORCHESTRATION_RETENTION_DEFAULT_SECONDS: "2592000"

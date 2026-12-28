@@ -62,6 +62,9 @@ EXPECTED_RUNTIME_ENV_VARS = frozenset(
         "S3_REGION",
         "S3_CONNECT_TIMEOUT_SECONDS",
         "S3_READ_TIMEOUT_SECONDS",
+        "KMS_KEY_ID",
+        "KMS_REGION",
+        "KMS_ENDPOINT_URL",
         # orchestration/_settings.py & _state_machine.py
         "INTERNAL_TERMINATE_TOKEN",
         "ORCHESTRATION_RETENTION_DEFAULT_SECONDS",
@@ -275,6 +278,8 @@ def test_k8s_config_and_secret_pass_all_runtime_settings_loaders(
         evidence_settings = get_evidence_store_settings()
         assert evidence_settings.bucket == "proctoring-evidence"
         assert evidence_settings.region == "auto"
+        assert evidence_settings.kms_key_id == "alias/proctoring-evidence-prod"
+        assert evidence_settings.kms_region == "us-east-1"
 
         # Validate worker pod env independently (no API-only env overrides).
         for key in EXPECTED_RUNTIME_ENV_VARS | set(api_env) | set(worker_env):
