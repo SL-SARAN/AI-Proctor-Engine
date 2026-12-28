@@ -167,6 +167,12 @@ def _build_from_telemetry_audio(
         raw_value={
             "sample_rate_hz": int(message.payload.sample_rate_hz),
             "duration_ms": int(message.payload.duration_ms),
+            "encoding": getattr(message.payload, "encoding", "pcm16_le"),
+            **(
+                {"chunk_duration_ms": int(message.payload.chunk_duration_ms)}
+                if getattr(message.payload, "chunk_duration_ms", None) is not None
+                else {}
+            ),
         },
         bounding_boxes=[],
     )

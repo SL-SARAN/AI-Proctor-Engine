@@ -20,7 +20,8 @@
 
 import { WsClient } from './ws-client.js';
 import { RollingBuffer } from './rolling-buffer.js';
-import { buildEnvelope, TelemetryLightPayload, TelemetryHeavyFramePayload } from './envelope.js';
+import { buildEnvelope, TelemetryLightPayload, TelemetryHeavyFramePayload, TelemetryAudioChunkPayload } from './envelope.js';
+import { AudioCapture, AudioCaptureConfig } from './audio-capture.js';
 import {
   initMediaCapture,
   MediaCaptureResult,
@@ -44,6 +45,10 @@ export interface CaptureLoopConfig {
   maxLightFps?: number;
   /** Minimum time between light frame sends in ms (default 1000 = 1s) */
   lightFrameSendIntervalMs?: number;
+  /** Enable microphone VAD audio capture alongside webcam (default true). */
+  enableAudio?: boolean;
+  /** Optional audio capture configuration overrides. */
+  audioConfig?: AudioCaptureConfig;
 }
 
 export interface CaptureLoopDeps {
@@ -88,6 +93,7 @@ export class CaptureLoop {
 
   private mediaCapture: MediaCaptureResult | null = null;
   private faceInference: FaceInferenceRunner | null = null;
+  private audioCapture: AudioCapture | null = null;
   private animationFrameId: number | null = null;
   private lastFrameTime: number = 0;
   private lastLightSendTime: number = 0;
@@ -106,6 +112,8 @@ export class CaptureLoop {
       heavyFrameIntervalMs: deps.config?.heavyFrameIntervalMs ?? 2500,
       maxLightFps: deps.config?.maxLightFps ?? 15,
       lightFrameSendIntervalMs: deps.config?.lightFrameSendIntervalMs ?? 1000,
+      enableAudio: deps.config?.enableAudio ?? true,
+      audioConfig: deps.config?.audioConfig ?? {},
     };
   }
 
@@ -150,6 +158,63 @@ export class CaptureLoop {
       }
       this.faceInference = faceInference;
 
+      // Start microphone energy-gate VAD alongside webcam. Permission denial
+      // or track errors are reported as structured `audio_status` events and
+      // never abort the webcam capture loop.
+      if (this.config.enableAudio) {
+        const userOnChunk = this.config.audioConfig?.onChunk;
+        const userOnStatus = this.config.audioConfig?.onStatus;
+        const audioCapture = new AudioCapture({
+          ...this.config.audioConfig,
+          onChunk: (chunk) => {
+            const payload: TelemetryAudioChunkPayload = {
+              audio: chunk.base64,
+              sample_rate_hz: chunk.sampleRateHz,
+              duration_ms: 20,
+              encoding: chunk.encoding,
+              chunk_duration_ms: chunk.chunkDurationMs,
+            };
+            this.ws.send(
+              buildEnvelope(
+                'audio_chunk',
+                this.sessionId,
+                payload,
+                new Date(chunk.capturedAtMs),
+              ),
+            );
+            userOnChunk?.(chunk);
+          },
+          onStatus: (ev) => {
+            this.ws.send(
+              buildEnvelope('browser_event', this.sessionId, {
+                event_type: 'audio_status' as const,
+                detail: {
+                  state: ev.state,
+                  ...(ev.detail ? { message: ev.detail } : {}),
+                },
+              }),
+            );
+            userOnStatus?.(ev);
+          },
+        });
+        this.audioCapture = audioCapture;
+        await audioCapture.start();
+        if (this.stopRequested) {
+          audioCapture.stop();
+          this.audioCapture = null;
+          if (this.faceInference) {
+            this.faceInference.destroy();
+            this.faceInference = null;
+          }
+          if (this.mediaCapture) {
+            this.mediaCapture.destroy();
+            this.mediaCapture = null;
+          }
+          this.isInitializingFlag = false;
+          return;
+        }
+      }
+
       this.isRunningFlag = true;
       this.isInitializingFlag = false;
 
@@ -175,6 +240,11 @@ export class CaptureLoop {
     if (this.animationFrameId !== null) {
       cancelAnimationFrame(this.animationFrameId);
       this.animationFrameId = null;
+    }
+
+    if (this.audioCapture) {
+      this.audioCapture.stop();
+      this.audioCapture = null;
     }
 
     if (this.faceInference) {

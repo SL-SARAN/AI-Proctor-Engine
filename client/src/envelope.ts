@@ -52,10 +52,14 @@ export type TelemetryHeavyFrameEnvelope = Envelope<'telemetry_heavy_frame', Tele
 // Telemetry: Audio Chunk
 // ----------------------------------------------------------------------------
 
+export type AudioEncoding = 'pcm16_le' | 'pcm16_be' | 'webm_opus' | 'ogg_opus' | 'unknown';
+
 export interface TelemetryAudioChunkPayload {
-  audio: string; // Base64 PCM-16
+  audio: string; // Base64 PCM-16 or Opus/WebM container
   sample_rate_hz: 8000 | 16000 | 32000 | 48000;
-  duration_ms: number;
+  duration_ms: 10 | 20 | 30;
+  encoding?: AudioEncoding;
+  chunk_duration_ms?: number;
 }
 
 export type TelemetryAudioChunkEnvelope = Envelope<'audio_chunk', TelemetryAudioChunkPayload>;
@@ -71,7 +75,8 @@ export const VALID_BROWSER_EVENTS = [
   'fullscreenchange',
   'copy',
   'paste',
-  'contextmenu'
+  'contextmenu',
+  'audio_status'
 ] as const;
 
 export type BrowserEventType = typeof VALID_BROWSER_EVENTS[number];

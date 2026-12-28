@@ -89,7 +89,13 @@ VALID_BROWSER_EVENTS: frozenset[str] = frozenset(
         "copy",
         "paste",
         "contextmenu",
+        "audio_status",
     }
+)
+
+# Supported audio payload encodings.
+VALID_AUDIO_ENCODINGS: frozenset[str] = frozenset(
+    {"pcm16_le", "pcm16_be", "webm_opus", "ogg_opus", "unknown"}
 )
 
 # Heavy-frame encodings the server accepts.
@@ -217,8 +223,28 @@ class TelemetryAudioChunkPayload(BaseModel):
     )
     duration_ms: int = Field(
         ...,
-        description="Frame duration in ms; must be 10 | 20 | 30.",
+        description="VAD frame duration in ms; must be 10 | 20 | 30.",
     )
+    encoding: str = Field(
+        default="pcm16_le",
+        description="Audio encoding (pcm16_le, pcm16_be, webm_opus, ogg_opus, unknown).",
+    )
+    chunk_duration_ms: int | None = Field(
+        default=None,
+        ge=1,
+        le=60000,
+        description="Optional duration of a recorded container chunk (e.g. 3000-5000 ms for MediaRecorder).",
+    )
+
+    @field_validator("encoding")
+    @classmethod
+    def _audio_encoding_valid(cls, v: str) -> str:
+        if v not in VALID_AUDIO_ENCODINGS:
+            raise ValueError(
+                f"Audio encoding '{v}' is not supported; "
+                f"use one of {sorted(VALID_AUDIO_ENCODINGS)}."
+            )
+        return v
 
     @field_validator("sample_rate_hz")
     @classmethod

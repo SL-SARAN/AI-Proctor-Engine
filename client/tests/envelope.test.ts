@@ -148,12 +148,12 @@ describe('parseServerMessage', () => {
 });
 
 describe('VALID_BROWSER_EVENTS', () => {
-  it('contains exactly 7 event types', () => {
-    expect(VALID_BROWSER_EVENTS).toHaveLength(7);
+  it('contains exactly 8 event types', () => {
+    expect(VALID_BROWSER_EVENTS).toHaveLength(8);
   });
 
-  it('includes the documented 6 events + contextmenu', () => {
-    const expected = ['visibilitychange', 'blur', 'focus', 'fullscreenchange', 'copy', 'paste', 'contextmenu'];
+  it('includes the documented 6 events + contextmenu + audio_status', () => {
+    const expected = ['visibilitychange', 'blur', 'focus', 'fullscreenchange', 'copy', 'paste', 'contextmenu', 'audio_status'];
     for (const e of expected) {
       expect(VALID_BROWSER_EVENTS).toContain(e);
     }

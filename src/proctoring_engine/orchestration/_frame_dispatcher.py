@@ -680,9 +680,26 @@ class FrameDispatcher:
         message: TelemetryAudioChunk,
         telemetry_event_id: uuid.UUID,
     ) -> None:
-        """Decode the PCM audio, run VAD, push the chunk-level result."""
+        """Decode the PCM audio, run VAD, push the chunk-level result.
+
+        Browser MediaRecorder Opus/WebM chunks (``encoding not in ('pcm16_le',
+        'pcm16_be')``) are validated and accepted without crashing PCM decode;
+        server-side container transcoding for ``webrtcvad`` requires
+        ffmpeg/libopus and is not yet wired.
+        """
+        encoding = getattr(message.payload, "encoding", "pcm16_le")
+        if encoding not in ("pcm16_le", "pcm16_be"):
+            logger.debug(
+                "Skipping PCM VAD decode for non-PCM audio chunk encoding=%s "
+                "session=%s chunk_duration_ms=%s.",
+                encoding,
+                self._config.context.exam_session_id,
+                getattr(message.payload, "chunk_duration_ms", None),
+            )
+            return
+
         try:
-            samples = _decode_pcm(message)
+            samples = _decode_pcm(message, encoding=encoding)
         except Exception as exc:
             logger.warning(
                 "Audio decode failed for session %s: %s",
@@ -825,7 +842,11 @@ def _captured_at_ms(message: Any) -> int:
     return int(time.time() * 1000)
 
 
-def _decode_pcm(message: TelemetryAudioChunk) -> np.ndarray:
+def _decode_pcm(
+    message: TelemetryAudioChunk,
+    *,
+    encoding: str = "pcm16_le",
+) -> np.ndarray:
     """Decode a base64 PCM audio chunk to an int16 numpy array.
 
     Defers to ``preprocessing.audio.decode_pcm_audio_chunk``.
@@ -838,7 +859,7 @@ def _decode_pcm(message: TelemetryAudioChunk) -> np.ndarray:
 
     return decode_pcm_audio_chunk(
         message.payload.audio,
-        encoding="pcm16_le",
+        encoding=encoding,
         sample_rate_hz=message.payload.sample_rate_hz,
     )
 

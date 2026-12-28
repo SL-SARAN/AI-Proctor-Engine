@@ -85,6 +85,12 @@ _BROWSER_ACCUMULATION_EVENTS: Final[frozenset[str]] = frozenset({
     "blur",
 })
 
+# Browser event types that are purely diagnostic/lifecycle telemetry and must
+# never emit MEDIUM proctoring flags (e.g. healthy microphone 'ready' / 'unmute').
+_NON_FLAGGING_BROWSER_EVENTS: Final[frozenset[str]] = frozenset({
+    "audio_status",
+})
+
 
 # ---------------------------------------------------------------------------
 # PolicySnapshot — frozen config from the session's PolicyConfig row
@@ -1190,9 +1196,12 @@ class SessionAggregator:
         """Process a browser-event inference result.
 
         ``visibilitychange`` and ``blur`` events contribute to the
-        accumulated-score path as ``MEDIUM`` flags.  Other browser
+        accumulated-score path as ``MEDIUM`` flags.  Diagnostic lifecycle
+        events (e.g. ``audio_status``) return no flags.  Other browser
         events are logged as ``MEDIUM`` flags without accumulation.
         """
+        if result.event_type in _NON_FLAGGING_BROWSER_EVENTS:
+            return []
 
         accumulates = result.event_type in _BROWSER_ACCUMULATION_EVENTS
         weight = self._policy.weight_for(RULE_BROWSER_EVENT) if accumulates else 0.0

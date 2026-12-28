@@ -260,6 +260,48 @@ describe('CaptureLoop', () => {
 
       expect(cancelAnimationFrame).toHaveBeenCalled();
     });
+
+    it('keeps webcam capture running when microphone permission is denied', async () => {
+      const origMediaDevices = navigator.mediaDevices;
+      const err = new Error('Mic denied');
+      err.name = 'NotAllowedError';
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: { getUserMedia: vi.fn().mockRejectedValueOnce(err) },
+      });
+      try {
+        const userOnStatus = vi.fn();
+        loop = new CaptureLoop({
+          sessionId: 'test-session-id',
+          ws: mockWs,
+          rollingBuffer: mockRollingBuffer,
+          config: {
+            enableAudio: true,
+            audioConfig: { onStatus: userOnStatus },
+          },
+        });
+        await loop.start();
+        expect(loop.isRunning()).toBe(true);
+        expect(userOnStatus).toHaveBeenCalledWith({
+          state: 'permission_denied',
+          detail: 'Mic denied',
+        });
+        expect(mockWsSend).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: 'browser_event',
+            payload: {
+              event_type: 'audio_status',
+              detail: { state: 'permission_denied', message: 'Mic denied' },
+            },
+          }),
+        );
+      } finally {
+        Object.defineProperty(navigator, 'mediaDevices', {
+          configurable: true,
+          value: origMediaDevices,
+        });
+      }
+    });
   });
 });
 
