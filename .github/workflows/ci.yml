@@ -262,3 +262,49 @@ jobs:
           name: client-dist
           path: client/dist/
           retention-days: 14
+
+  gateway:
+    name: Gateway tests + typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: gateway/package-lock.json
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-gateway-${{ runner.os }}-py3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            pip-gateway-${{ runner.os }}-py3.11-
+
+      - name: Install Python backend dependencies for gateway E2E
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Install gateway dependencies
+        working-directory: gateway
+        run: npm ci
+
+      - name: Type-check gateway
+        working-directory: gateway
+        run: npm run typecheck
+
+      - name: Run gateway unit + E2E tests
+        working-directory: gateway
+        env:
+          PYTHON: python
+        run: npm test

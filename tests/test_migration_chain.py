@@ -201,6 +201,92 @@ def test_no_duplicate_enum_values_in_post_initial_migrations() -> None:
             )
 
 
+# Regexes for unguarded DDL statements that could collide with ``20260717_0001``
+# (``Base.metadata.create_all``).  Idempotent ``IF NOT EXISTS`` guards are
+# intentionally excluded so post-initial migrations can safely upgrade legacy
+# databases created before a new ORM model/column/index was added.
+_DUPLICATE_DDL_PATTERNS: dict[str, tuple[re.Pattern[str], int, bool]] = {
+    "ADD COLUMN": (
+        re.compile(
+            r"ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(?!IF\s+NOT\s+EXISTS\b)(\w+)",
+            re.IGNORECASE,
+        ),
+        2,
+        True,  # scope lookup to the target CREATE TABLE block
+    ),
+    "ADD CONSTRAINT": (
+        re.compile(
+            r"ALTER\s+TABLE\s+(\w+)\s+ADD\s+CONSTRAINT\s+(\w+)",
+            re.IGNORECASE,
+        ),
+        2,
+        False,
+    ),
+    "CREATE TABLE": (
+        re.compile(
+            r"CREATE\s+TABLE\s+(?!IF\s+NOT\s+EXISTS\b)(\w+)",
+            re.IGNORECASE,
+        ),
+        1,
+        False,
+    ),
+    "CREATE INDEX": (
+        re.compile(
+            r"CREATE\s+INDEX\s+(?:CONCURRENTLY\s+)?(?!IF\s+NOT\s+EXISTS\b)(\w+)\s+ON\s+(\w+)",
+            re.IGNORECASE,
+        ),
+        1,
+        False,
+    ),
+    "CREATE UNIQUE INDEX": (
+        re.compile(
+            r"CREATE\s+UNIQUE\s+INDEX\s+(?:CONCURRENTLY\s+)?(?!IF\s+NOT\s+EXISTS\b)(\w+)\s+ON\s+(\w+)",
+            re.IGNORECASE,
+        ),
+        1,
+        False,
+    ),
+    "ALTER TABLE.*ADD": (
+        re.compile(
+            r"ALTER\s+TABLE\s+(\w+)\s+ADD\s+"
+            r"(?!CONSTRAINT\b|COLUMN\b|UNIQUE\b|CHECK\b|PRIMARY\b|FOREIGN\b|EXCLUDE\b|IF\b)(\w+)",
+            re.IGNORECASE,
+        ),
+        2,
+        True,  # bare ADD <col> syntax; scope to table block
+    ),
+}
+
+
+def _extract_table_block(ddl: str, table_name: str) -> str | None:
+    """Return the ``CREATE TABLE <table> (...)`` body from rendered DDL, if any."""
+    m = re.search(
+        rf"CREATE\s+TABLE\s+{re.escape(table_name)}\s*\((.*?)\n\s*\)",
+        ddl,
+        re.IGNORECASE | re.DOTALL,
+    )
+    return m.group(1) if m is not None else None
+
+
+def _find_duplicate_ddl_match(
+    operation: str, sql: str, initial_ddl: str
+) -> tuple[str, str] | None:
+    """Return ``(table_or_obj, needle)`` if ``sql`` redeclares an initial object."""
+    pattern, obj_group, scope_to_table = _DUPLICATE_DDL_PATTERNS[operation]
+    for match in pattern.finditer(sql):
+        needle = match.group(obj_group)
+        if scope_to_table:
+            table_name = match.group(1)
+            haystack = _extract_table_block(initial_ddl, table_name)
+            if haystack is None:
+                continue
+        else:
+            haystack = initial_ddl
+        if re.search(rf"\b{re.escape(needle)}\b", haystack, re.IGNORECASE):
+            return (match.group(1), needle)
+    return None
+
+
 @pytest.mark.parametrize(
     "operation",
     [
@@ -232,54 +318,19 @@ def test_no_duplicate_schema_objects_in_post_initial_migrations(
     """
 
     initial_ddl = _render_initial_ddl()
-    initial_ddl_upper = initial_ddl.upper()
-
-    # Build a regex per operation that captures the object identifier.
-    patterns: dict[str, re.Pattern[str]] = {
-        "ADD COLUMN": re.compile(
-            r"ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)", re.IGNORECASE
-        ),
-        "ADD CONSTRAINT": re.compile(
-            r"ALTER\s+TABLE\s+(\w+)\s+ADD\s+CONSTRAINT\s+(\w+)", re.IGNORECASE
-        ),
-        "CREATE TABLE": re.compile(r"CREATE\s+TABLE\s+(\w+)", re.IGNORECASE),
-        "CREATE INDEX": re.compile(
-            r"CREATE\s+INDEX\s+(\w+)\s+ON\s+(\w+)", re.IGNORECASE
-        ),
-        "CREATE UNIQUE INDEX": re.compile(
-            r"CREATE\s+UNIQUE\s+INDEX\s+(\w+)\s+ON\s+(\w+)", re.IGNORECASE
-        ),
-        "ALTER TABLE.*ADD": re.compile(
-            r"ALTER\s+TABLE\s+(\w+)\s+ADD\s+(?!CONSTRAINT|COLUMN)(\w+)",
-            re.IGNORECASE,
-        ),
-    }
-
-    pattern = patterns[operation]
-    seen: set[tuple[str, ...]] = set()
     for revision in _iter_post_initial_revisions():
         sql = _render_migration_sql(revision)
-        for match in pattern.finditer(sql):
-            groups = tuple(g.lower() for g in match.groups() if g)
-            if groups in seen:
-                continue
-            seen.add(groups)
-
-            # Reconstruct a "is this object in the initial DDL?" check
-            # by searching for ``object_name`` in the initial DDL.
-            for needle in groups:
-                # Use a word-boundary check so e.g. searching for "id"
-                # does not falsely match a longer identifier.
-                if re.search(rf"\b{re.escape(needle)}\b", initial_ddl_upper):
-                    pytest.fail(
-                        f"Revision {revision!r} performs "
-                        f"{operation!r} on {groups!r}, but the object "
-                        f"{needle!r} is already present in the initial "
-                        "migration's Base.metadata.create_all output. "
-                        "Either the migration is redundant (delete it) "
-                        "or the initial migration is stale (regenerate it "
-                        "from the current ORM)."
-                    )
+        dup = _find_duplicate_ddl_match(operation, sql, initial_ddl)
+        if dup is not None:
+            _target, needle = dup
+            pytest.fail(
+                f"Revision {revision!r} performs "
+                f"{operation!r} on {needle!r}, which is already present "
+                "in the initial migration's Base.metadata.create_all "
+                "output. Either guard it with IF NOT EXISTS (if needed "
+                "for upgrading legacy databases) or remove the redundant "
+                "DDL."
+            )
 
 
 def test_post_initial_migration_does_not_redeclare_initial_objects() -> None:
@@ -321,7 +372,7 @@ def test_post_initial_migration_does_not_redeclare_initial_objects() -> None:
     initial_tables: set[str] = set()
 
     create_table_pattern = re.compile(
-        r"CREATE\s+TABLE\s+(\w+)", re.IGNORECASE
+        r"CREATE\s+TABLE\s+(?!IF\s+NOT\s+EXISTS\b)(\w+)", re.IGNORECASE
     )
     for match in create_table_pattern.finditer(initial_ddl):
         initial_tables.add(match.group(1).lower())
@@ -405,3 +456,35 @@ def test_no_duplicate_tables_in_post_initial_migrations_negative_case(
             )
     finally:
         bad_migration.unlink(missing_ok=True)
+
+
+def test_duplicate_schema_object_regex_is_case_insensitive() -> None:
+    """Regression guard ensuring the shared matcher catches lowercase duplicates
+    and ignores valid non-column ADD clauses (UNIQUE/CHECK/PRIMARY/FOREIGN)."""
+    initial_ddl = _render_initial_ddl()
+    assert (
+        _find_duplicate_ddl_match(
+            "ADD COLUMN",
+            "ALTER TABLE flags ADD COLUMN policy_config_id UUID;",
+            initial_ddl,
+        )
+        is not None
+    )
+    # Adding a brand-new column with a common name must NOT false-positive
+    assert (
+        _find_duplicate_ddl_match(
+            "ADD COLUMN",
+            "ALTER TABLE flags ADD COLUMN brand_new_status TEXT;",
+            initial_ddl,
+        )
+        is None
+    )
+    # Valid ADD UNIQUE / CHECK / FOREIGN KEY must NOT match SQL keywords
+    assert (
+        _find_duplicate_ddl_match(
+            "ALTER TABLE.*ADD",
+            "ALTER TABLE termination_records ADD UNIQUE (exam_session_id);",
+            initial_ddl,
+        )
+        is None
+    )

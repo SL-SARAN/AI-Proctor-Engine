@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { Miniflare, Log, LogLevel } from "miniflare";
 import esbuild from "esbuild";
+import fs from "node:fs";
 import path from "node:path";
 
 interface ServerTokens {
@@ -34,9 +35,19 @@ beforeAll(async () => {
   });
   const workerScript = buildResult.outputFiles[0].text;
 
-  // 2. Spawn Python FastAPI test server
+  // 2. Spawn Python FastAPI test server (cross-platform: Windows .venv, POSIX .venv, CI python)
   const rootDir = path.resolve(__dirname, "../..");
-  const pythonPath = path.join(rootDir, ".venv/Scripts/python.exe");
+  const venvPython =
+    process.platform === "win32"
+      ? path.join(rootDir, ".venv/Scripts/python.exe")
+      : path.join(rootDir, ".venv/bin/python");
+  const pythonPath =
+    process.env.PYTHON?.trim() ||
+    (fs.existsSync(venvPython)
+      ? venvPython
+      : process.platform === "win32"
+        ? "python"
+        : "python3");
   const scriptPath = path.join(rootDir, "tests/integration/run_test_ws_server.py");
 
   pythonProc = spawn(pythonPath, [scriptPath, "--port", String(originPort)], {

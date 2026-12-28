@@ -75,7 +75,7 @@ design doc, and code anchor is enumerated; the checklist mirrors
 |---|---|---|---|---|
 | 1 | Data models | Implemented + reconciled | `docs/01-data-models-design.md` | `src/proctoring_engine/models.py` |
 | 2 | Initial Alembic migration | Implemented | (DB-level trigger) | `migrations/versions/20260717_0001_initial_proctoring_schema.py` |
-| 3 | Audit reconciliation migration | Implemented | (DB-level `flag_immutable` trigger) | `migrations/versions/20260718_0002_audit_reconciliation.py` |
+| 3 | Audit reconciliation + follow-up migrations | Implemented (`0002`→`0006`) | `migrations/versions/` | `20260718_0002` → `20261228_0006` |
 | 4 | Boundary / integrity unit tests | Implemented (see CI) | `docs/08-test-strategy-design.md` | `tests/test_models.py` |
 | 5 | PostgreSQL integration tests | Implemented (see CI) | `docs/08` integration section | `tests/integration/` |
 | 6 | GitHub Actions CI | Implemented | `.github/workflows/ci.yml` | `.github/workflows/ci.yml` |
@@ -90,9 +90,9 @@ design doc, and code anchor is enumerated; the checklist mirrors
 | 14 | Inference modules (6 modalities) | **Implemented (see CI)** | `docs/04-inference-modules-design.md` | `src/proctoring_engine/inference/` |
 | 15 | Fusion & flagging engine | **Implemented (see CI)** | `docs/05-fusion-flagging-engine-design.md` | `src/proctoring_engine/fusion/` |
 | 16 | Evidence store | **Implemented (see CI)** | `docs/06-evidence-audit-store-design.md` | `src/proctoring_engine/evidence/` |
-| 17 | API & orchestration | **Implemented (see CI)** | `docs/07-api-orchestration-design.md` | `src/proctoring_engine/orchestration/` |
-| 18 | Browser client skeleton (WS client, browser events, rolling buffer, kill-switch UI) | **Implemented (see CI)** | `docs/02-ingestion-layer-design.md` | `client/` |
-| 19 | Client-side inference (FaceDetector, FaceLandmarker + capture loop) | **Implemented (see CI)** | `docs/04-inference-modules-design.md` | `client/src/media-capture.ts`, `client/src/face-inference.ts`, `client/src/capture-loop.ts` |
+| 17 | API & orchestration (incl. LMS outbox) | **Implemented (see CI)** | `docs/07-api-orchestration-design.md` | `src/proctoring_engine/orchestration/` |
+| 18 | Browser client (WS client, `session_ready` gate, offline buffer, evidence upload, kill-switch UI) | **Implemented (see CI)** | `docs/02-ingestion-layer-design.md` | `client/` |
+| 19 | Client-side capture & inference (FaceDetector, capture loop, VAD-gated audio capture) | **Implemented (see CI)** | `docs/04-inference-modules-design.md` | `client/src/media-capture.ts`, `client/src/face-inference.ts`, `client/src/capture-loop.ts`, `client/src/audio-capture.ts` |
 | 20 | Redis-backed `LaunchStateStore` (cross-replica state sharing) | **Implemented (see CI)** | `docs/DEPLOYMENT.md` §6.2 | `src/proctoring_engine/lti/state.py` (`LaunchStateStore` Protocol, `InMemoryLaunchStateStore`, `RedisLaunchStateStore`) |
 | 21 | Live cluster provisioning + e2e smoke | Pending | `docs/DEPLOYMENT.md` | — |
 
@@ -121,9 +121,10 @@ POST /lti/launch
    │  issue short-lived session token
    │
    ▼
-WS /ws/session/{session_id}?token=...
-   │  on connect: ExamSession.PENDING → ACTIVE
-   │  enforce ExamSession.consent_recorded_at
+WS /ws  (Sec-WebSocket-Protocol: proctoring-v1.<jwt>)
+   │  on connect: validate token, role, consent, status, lease (4010)
+   │  ExamSession.PENDING → ACTIVE (or resume REINSTATED)
+   │  send session_ready (client gates getUserMedia/capture/buffering on it)
    │
    ├──► client → server (envelope)
    │     • telemetry_light  (face_presence, head_pose — results only, never pixels)
@@ -184,11 +185,15 @@ WS /ws/session/{session_id}?token=...
 ## 4. Session lifecycle state machine
 
 ```
-PENDING ──(first successful WS connect)──► ACTIVE
-ACTIVE  ──(normal submit)──► COMPLETED
-ACTIVE  ──(auto kill-switch OR admin /terminate)──► TERMINATED
-ACTIVE  ──(ProctorReview pending on a flag)──► UNDER_REVIEW
-TERMINATED ──(ProctorReview created)──► UNDER_REVIEW
+PENDING    ──(first successful WS connect)──► ACTIVE
+PENDING    ──(identity unavailable, no override)──► TERMINATED
+ACTIVE     ──(normal submit)──► COMPLETED
+ACTIVE     ──(auto kill-switch OR admin /terminate)──► TERMINATED
+TERMINATED ──(ProctorReview upheld)──► UNDER_REVIEW
+TERMINATED ──(ProctorReview overturned)──► REINSTATED
+COMPLETED  ──(ProctorReview upheld)──► UNDER_REVIEW
+REINSTATED ──(ProctorReview upheld)──► UNDER_REVIEW
+REINSTATED ──(subsequent auto kill-switch OR admin /terminate)──► TERMINATED
 ```
 
 Locked constraints:
@@ -250,66 +255,34 @@ which layer is being implemented:
     constraint `uq_evidence_artifacts_one_per_flag` enforces this.
 12. **The audit-trail guarantee is verified end-to-end against a
     real PostgreSQL engine in CI** — the `termination_record_immutable`
-    and `flag_immutable` triggers reject direct `UPDATE` and
+    and `flag_immutable` (plus `termination_delivery_event_immutable`)
+    triggers reject direct `UPDATE` and
     `DELETE` SQL, not just ORM-mediated writes.
 
-## 7. Deliberate v1 gaps
+## 7. Deliberate v1 / current gaps
 
-- No browser client, browser-event listener, local rolling evidence
-  buffer, or fullscreen / tab enforcement.
-- No authenticated WebSocket protocol, sparse-frame upload path, ack
-  handling, or client kill-switch.
-- No LTI 1.3 / OIDC launch validation, JWKS / key rotation, grade
-  passback, or LMS termination callback.
-- No face detection / mesh, face embedding, identity matching, object
-  detection, VAD, audio ingestion, or async worker queue.
-- No fusion & flagging engine — the per-session aggregator is the
-  next atomic layer.
-- No S3-compatible evidence storage adapter (R2 in production,
-  MinIO locally), envelope encryption / KMS, lifecycle rule,
-  background retention purge, or artifact upload verification.
-- No reviewer / admin API or authorization model (beyond the
-  LTI-roles-derived split and the `INTERNAL_TERMINATE_TOKEN`).
-- No calibration data or false-positive evaluation for gaze,
-  identity, face count, or monitor detection. Default thresholds in
-  `PolicyConfig` are **not validated** as final.
-- **No resume / reinstatement after termination.** Per the turn N+5
-  open-decision resolution: the engine is a proctoring sidecar; the
-  LMS handles attempt lifecycle through its own tools.
-- **No scheduler for the retention-deletion job.** The
-  ``run_retention_deletion`` worker is a pure function callable
-  by any scheduler (APScheduler, Celery beat, Kubernetes
-  CronJob). Wiring it into the deployment is the orchestration
-  layer's responsibility.
-- **No envelope encryption / KMS.** The
-  ``EvidenceArtifact.encryption_key_reference`` field exists but
-  the production encryption wrapper is a deployment concern; the
-  evidence store treats blobs as opaque content. Adding
-  envelope encryption is a non-code-deployable change to
-  ``S3EvidenceStore.upload`` (``server_side_encryption`` + KMS
-  key ID parameters).
-- **No async worker that drives ``SessionAggregator`` end-to-end.**
-  The aggregator class is built and tested; the orchestration
-  layer persists its ``FlagDecision`` outputs
-  (``persist_flag_decision``); but the glue that takes inbound
-  ``TelemetryEvent`` rows, runs the inference, feeds the
-  aggregator, and persists the resulting ``Flag`` is the next
-  layer (an async worker pool) or, more pragmatically, runs
-  inside the WebSocket handler (turn N+2 already buffers events
-  to ``TelemetryEventBuffer``; the consumer of that buffer is not
-  yet built).
-- **No LTI AGS (Assignment and Grade Services) grade passback.**
-  The engine's role stops at creating the immutable
-  ``TerminationRecord``; the LMS-side grade update is a separate
-  integration that the v1 design doc does not include.
-- **``PolicyConfig.name`` uniqueness vs. versioning** — schema
-  constraint ``unique=True`` on ``name`` blocks two POSTs with
-  the same name even when the first is retired via
-  ``retire_previous=True``.  Surfaced as a new open decision in
-  ``SYSTEM_STATE.md`` §5 (turn N+7); the v2 fix is a partial
-  unique constraint on ``(name, is_active=True,
-  retired_at IS NULL)``.  Until then, callers must give each
-  version a distinct name.
+- **Server-side Opus/WebM → PCM transcoding** for `webrtcvad` requires
+  `ffmpeg`/`libopus` and is not yet wired. Browser container chunks are
+  validated, persisted with metadata, and accepted without errors.
+- **Live `/ws` `PolicyConfig` DB/Redis lookup** is not yet wired;
+  `PolicySnapshot.default_hardcoded()` is isolated behind
+  `USE_HARDCODED_POLICY` (blocked at startup in `staging` / `prod` /
+  `production`), and `POST /admin/policy-config` reports
+  `active_in_live_ws: false`.
+- **No scheduler wired for `run_retention_deletion`** (pure callable
+  ready for a Kubernetes CronJob).
+- **No envelope encryption / KMS** wrapper around `S3EvidenceStore`.
+- **No standalone `proctoring_engine.worker` entrypoint** (referenced
+  by `k8s/04-deployment-worker.yaml`), no `/metrics` endpoint, and no
+  Redis manifest/LTI/ML env wiring in `k8s/` yet.
+- **`_AlwaysZeroBackend`** remains the placeholder fallback when
+  `face_recognition` is absent.
+- **No calibration data or false-positive evaluation** for gaze,
+  identity, face count, object detection, or liveness thresholds.
+- **No LTI AGS grade passback** beyond the transactional
+  `lms_delivery_outbox` webhook/callback delivery worker.
+- **Out of v1:** earbuds/smartwatch object classes, `pyannote.audio`
+  diarization, `pgvector` ANN search, and deepfake/3D-mask liveness.
 
 ## 8. Iteration policy (how this file changes)
 
@@ -331,15 +304,11 @@ audit trail for those changes.
 
 ## 9. Next single atomic layer (per `SKILLS_ALIGNMENT.md` §5 and `SYSTEM_STATE.md` §12)
 
-**Production deployment** (turn N+11). All client and server layers
-are complete: the data model, ingestion, preprocessing, inference
-(server-side and client-side), fusion, evidence, orchestration,
-browser client with capture, client-side inference, and now the
-Redis-backed launch-state store. The remaining unchecked item is
-the live Kubernetes cluster provisioning and end-to-end smoke test
-on a real cluster. The manifests under `k8s/00-…` through `k8s/10-…`
-are reviewed; the cluster itself is the next environment to
-provision.
+Core backend, browser client, Cloudflare Durable Objects edge gateway,
+and Steps A–G hardening are implemented. See `SYSTEM_STATE.md` §12 for
+the remaining unchecked operational items (server-side Opus/WebM
+transcoding, live DB/Redis policy lookup in `/ws`, worker/retention/metrics/KMS/k8s
+runtime wiring, and live Kubernetes cluster provisioning).
 
 ## 10. Deployment topology (locked)
 
@@ -387,4 +356,5 @@ Full topology, sizing, and the secrets model are in
 | 2026-08-16 | **`FrameDispatcher` wires the pipeline (turn 9a).** New `src/proctoring_engine/orchestration/_frame_dispatcher.py`: per-session background `threading.Thread` that drains the WebSocket-layer `TelemetryEventBuffer` via `pop_blocking(timeout=0.1)`, dispatches heavy frames through the `SessionAggregator`, and emits `FlagDecision`s onto a thread-safe `queue.Queue`. `BufferedEvent.synthetic_id` bridges the buffer's key (tuple of `telemetry_event_id`, `event_type`) to the dispatcher. `_event_id_to_buffered` dict tracks pending telemetry IDs so the aggregator's contributing-event references survive the queue hop. Dispatcher `start()` / `stop(timeout=5.0)` lifecycle: `stop()` flips `_stop_event` then joins the thread. Failures in a single dispatch are logged and skipped — the loop continues. Per-frame JPEGs and audio buffers are NOT stored on the dispatcher; the buffer holds the rolling-buffer entries and the evidence-flush route (`POST /sessions/{id}/flags/{flag_id}/evidence`) is what calls into the evidence store. | Claude |
 | 2026-08-17 | **Flag persistence wiring (turn 9b).** New `src/proctoring_engine/orchestration/_flag_persistence_worker.py`: a second per-session background `threading.Thread` that drains `flag_decisions` (the dispatcher's output queue), opens a sync SQLAlchemy session via `get_db`, and calls `persist_flag_decision` to translate each `FlagDecision` into immutable `Flag` + `FlagTelemetryEvent` rows in a single transaction. Append-only invariant preserved by the existing `flag_immutable` PostgreSQL trigger. The worker accepts an `on_kill_switch(flag_id: str, reason: str)` callback that fires synchronously when `decision.triggered_termination=True` — the callback is invoked from inside the worker thread, so the consumer is responsible for any thread-to-event-loop bridging it needs (see turn 9c). `start()` / `stop(timeout=5.0)` symmetric with the dispatcher. | Claude |
 | 2026-08-20 | **Kill-switch delivery + lifespan wiring (turn 9c).** Closes the loop between persistence and the client. Two pieces: (1) `_handle_kill_switch` on `FlagPersistenceWorker` upserts the 1:1 `TerminationRecord` keyed by `exam_session_id` (set `triggering_flag_id` + `reason` to the rule code, insert if missing, update if present) and then invokes the `on_kill_switch` callback. The termination write is committed before the callback fires so the kill-switch delivery never races against a missing row. (2) The WebSocket route (`src/proctoring_engine/websocket/routes.py`) constructs the `PolicySnapshot` + `SessionContext` + `FrameDispatcher` + `FlagPersistenceWorker` per accepted connection, captures the running event loop, and passes a `loop.call_soon_threadsafe(kill_switch_queue.put_nowait, (flag_id, reason))` bridge as the worker's `on_kill_switch`. A second coroutine `_start_kill_switch_drain` (returned as an `asyncio.Task`, not awaited — it self-loops on `kill_switch_queue.get()`) reads the bridge queue, calls `DeliveryService.prepare_kill_switch`, and sends the JSON envelope on the WebSocket. Both the dispatcher and worker are stopped in the route's `finally` block before the WebSocket closes. 723 Python unit tests passing. Next layer: live K8s cluster provisioning + e2e smoke test on a real cluster (turn 10). | Claude |
-| 2026-08-20 | **End-to-end smoke test (turn 10).** New `tests/test_e2e_smoke.py` exercises the **full client-to-flag loop** through a real FastAPI app: a fake LTI launch (mocked OIDC discovery + JWKS via `pytest-httpx`) issues a session token, the client opens a WebSocket with that token in the `Sec-WebSocket-Protocol` header, streams three `telemetry_light` events with `face_count=2`, the aggregator fires `RULE_SECOND_PERSON` ("second_person"), the persistence worker writes the immutable `Flag` row + three `TelemetryEvent` rows + three `FlagTelemetryEvent` links + the 1:1 `TerminationRecord`, the asyncio.Queue bridge sends the `kill_switch` message over the WS, the client acks it, the `POST /sessions/{id}/flags/{flag_id}/evidence` route seals a blob through the `InMemoryEvidenceStore`, and the `EvidenceArtifact` row is committed. Eight phases, one polling helper (`_wait_for_db_row` polls with `db.expire_all()` per iteration because the persistence worker writes from a separate thread), one fresh-session-per-call `get_db` factory (the WS handler runs in a worker thread; sharing a session across threads detaches loaded instances when the worker thread closes the session). SQLite-only — does not require `INTEGRATION_DATABASE_URL`. Runs in 3.12 s. Total: 724 Python unit tests passing (723 prior + 1 new). **Two pre-existing items surfaced (not fixed in this turn):** (a) the kill-switch `payload.reason` value emitted by the Python code is `"second_person"` / `"gaze_away_frequency"` / `"accumulated_score"` (matches the `RULE_*` constants in `src/proctoring_engine/fusion/aggregator.py`) but the Python `KillSwitchPayload.reason` docstring and the TypeScript client's `REASON_MESSAGES` map (in `client/src/kill-switch.ts`) use `"second_person_detected"` / `"gaze_frequency_exceeded"` / `"accumulated_score_exceeded"` — a contract drift requiring a separate atomic turn to resolve; (b) the identity-match `_AlwaysZeroBackend` stub (`src/proctoring_engine/orchestration/_frame_dispatcher.py:835`) is an organic Turn 9a placeholder, not a designed fail-closed/block-by-default mechanism, and the designed `identity_verification_status` field that would distinguish "library not installed" from "looks like impersonation" was never built (grep-verified absent across the codebase, the docs, and the migration history) — the identity-match parked item remains parked. Next layer: live K8s cluster provisioning + e2e smoke test on a real cluster (turn 11). | Claude |
+| 2026-08-20 | **End-to-end smoke test (turn 10).** New `tests/test_e2e_smoke.py` exercises the full LTI launch → WS connection → telemetry stream → `RULE_SECOND_PERSON` flag → kill-switch round-trip → evidence seal → termination record loop through a real FastAPI app. | Claude |
+| 2026-12-28 | **Steps A–G + Option 1 CI/docs alignment.** Row-level `SELECT ... FOR UPDATE` in `apply_transition` (Step A, `d24a654`); Layer 1 Redis WS lease + pong-driven heartbeat + Layer 2 active-exam lock (Step B, `2f954e0`); Redis `SessionAggregator` state persistence + Postgres fallback (Step C, `39473a2`); post-`session_ready` FIFO `OfflineBuffer` + synchronous `pagehide`/kill-switch evidence upload (Step D, `18f52f7`); `post_seal_evidence` hardening + `PolicySnapshot.default_hardcoded()` + `USE_HARDCODED_POLICY` boot guard (Step E, `9459a21`); transactional `lms_delivery_outbox` + `LmsDeliveryWorker` + migration `20261228_0006` (Step F, `4b83859`); VAD-gated browser `AudioCapture` + Opus/WebM & `audio_status` wire contract + `pcm16_be` decoding (Step G, `c864b79`). Option 1 adds `gateway` job to CI, makes `gateway-e2e.test.ts` cross-platform, fixes case-sensitivity/`IF NOT EXISTS` bugs in `tests/test_migration_chain.py`, completes `.env.example`, aligns stale `kill_switch` reason strings, polishes 4 minor `audio-capture.ts` edge cases, and syncs cross-cutting docs. | Antigravity |

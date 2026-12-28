@@ -121,7 +121,7 @@ The client holds camera initialization (`getUserMedia`) and telemetry sending un
 
 **`kill_switch`** is the important one — the single message that instructs the exam client to lock the interface and force-submit:
 ```json
-{ "reason": "second_person_detected | gaze_frequency_exceeded | accumulated_score_exceeded", "flag_id": "uuid" }
+{ "reason": "second_person | gaze_away_frequency | accumulated_score | liveness_check_failed | identity_mismatch", "flag_id": "uuid" }
 ```
 
 The client's obligation on receipt: immediately disable further input, submit whatever answer state exists, display a neutral "this session has ended" message (not an accusatory one — the human review process, not the client UI, is where a disputed termination gets adjudicated), and send a final acknowledgment back so `TerminationRecord.kill_switch_ack_at` can be set.

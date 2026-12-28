@@ -296,6 +296,7 @@ and the structured markdown table of choices is emitted instead.
 | Halting clause | If context is insufficient, stop and ask, do not guess. |
 | Incremental lifecycle | One atomic layer per turn, status checklist updated. |
 
-This is the contract. The next atomic layer is the one at the top
-of the unchecked portion of `SYSTEM_STATE.md` §12 — currently the
-`AdminUser` table.
+This is the contract. See `SYSTEM_STATE.md` §12 for the current
+checked/unchecked items (all core layers and Steps A–G are built;
+remaining items are operational/runtime wiring and live cluster
+deployment).

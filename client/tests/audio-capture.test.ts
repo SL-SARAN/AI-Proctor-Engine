@@ -430,4 +430,70 @@ describe('AudioCapture lifecycle, VAD gating, and teardown', () => {
     expect(mockTrack.stop).toHaveBeenCalledTimes(1);
     expect(cap.isActive()).toBe(false);
   });
+
+  it('guards NaN chunkDurationMs, stays quiet on stale getUserMedia rejection, and stops if AudioContext remains suspended', async () => {
+    const chunks: RecordedAudioChunk[] = [];
+    const capNan = new AudioCapture({
+      energyThreshold: 0.01,
+      vadPollIntervalMs: 100,
+      chunkDurationMs: Number.NaN,
+      onChunk: (c) => chunks.push(c),
+    });
+    await capNan.start();
+    rmsLevel = 0.2;
+    vi.advanceTimersByTime(100);
+    vi.advanceTimersByTime(4000);
+    await vi.waitFor(() => {
+      expect(chunks).toHaveLength(1);
+    });
+    expect(chunks[0]!.chunkDurationMs).toBe(4000);
+    capNan.stop();
+
+    // Stale getUserMedia rejection after stop() must not emit status
+    let rejectStale!: (e: Error) => void;
+    mockGetUserMedia.mockReturnValueOnce(
+      new Promise<MockMediaStream>((_res, rej) => { rejectStale = rej; }),
+    );
+    const staleStatuses: AudioStatusEvent[] = [];
+    const capStale = new AudioCapture({ onStatus: (s) => staleStatuses.push(s) });
+    const p = capStale.start();
+    capStale.stop();
+    const denied = new Error('late deny');
+    denied.name = 'NotAllowedError';
+    rejectStale(denied);
+    expect(await p).toBe(false);
+    expect(staleStatuses).toEqual([]);
+
+    // AudioContext that stays suspended after resume() reports unavailable and returns false
+    mockCtxClose.mockClear();
+    (globalThis as Record<string, unknown>).AudioContext = class {
+      state = 'suspended';
+      sampleRate = 48000;
+      resume() {
+        return Promise.resolve();
+      }
+      createMediaStreamSource() {
+        return { connect: vi.fn(), disconnect: mockSourceDisconnect };
+      }
+      createAnalyser() {
+        return {
+          fftSize: 512,
+          disconnect: mockAnalyserDisconnect,
+          getFloatTimeDomainData(out: Float32Array) {
+            out.fill(0);
+          },
+        };
+      }
+      close() {
+        this.state = 'closed';
+        return mockCtxClose();
+      }
+    };
+    const suspStatuses: AudioStatusEvent[] = [];
+    const capSusp = new AudioCapture({ onStatus: (s) => suspStatuses.push(s) });
+    expect(await capSusp.start()).toBe(false);
+    expect(suspStatuses.map((s) => s.state)).toEqual(['unavailable']);
+    expect(mockCtxClose).toHaveBeenCalledTimes(1);
+    expect(capSusp.isActive()).toBe(false);
+  });
 });

@@ -149,9 +149,9 @@ class KillSwitchPayload(BaseModel):
     reason: str = Field(
         ...,
         description=(
-            "Termination reason code "
-            "(second_person_detected | gaze_frequency_exceeded | "
-            "accumulated_score_exceeded)."
+            "Termination reason code (matches Fusion RULE_* constants: "
+            "second_person | gaze_away_frequency | accumulated_score | "
+            "liveness_check_failed | identity_mismatch)."
         ),
     )
     flag_id: str = Field(

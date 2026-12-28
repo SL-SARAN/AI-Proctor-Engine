@@ -178,7 +178,7 @@ happened.
 | `id` | UUID, PK | |
 | `exam_session_id` | FK → ExamSession, unique | 1:1. |
 | `triggering_flag_id` | FK → Flag | The flag that caused the termination. |
-| `reason` | string | E.g. `second_person_confirmed`, `gaze_termination_exceeded`, `accumulated_score_exceeded`. |
+| `reason` | string | E.g. `second_person`, `gaze_away_frequency`, `accumulated_score`, `liveness_check_failed`, `identity_mismatch`. |
 | `client_delivery_status` | enum: `pending`, `sent`, `acknowledged`, `failed` | Kill-switch delivery state. |
 | `client_command_sent_at`, `client_acknowledged_at` | nullable timestamp | |
 | `lms_delivery_status` | enum: `pending`, `sent`, `acknowledged`, `failed` | LMS callback state. |

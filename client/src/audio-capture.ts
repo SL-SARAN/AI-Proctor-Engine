@@ -185,13 +185,25 @@ export class AudioCapture {
   };
 
   constructor(config: AudioCaptureConfig = {}) {
-    this.energyThreshold = config.energyThreshold ?? 0.02;
-    this.vadPollIntervalMs = Math.max(20, Math.round(config.vadPollIntervalMs ?? 150));
-    this.chunkDurationMs = Math.min(
-      60000,
-      Math.max(50, Math.round(config.chunkDurationMs ?? 4000)),
-    );
-    this.baselineIntervalMs = Math.max(0, Math.round(config.baselineIntervalMs ?? 0));
+    this.energyThreshold =
+      typeof config.energyThreshold === 'number' && Number.isFinite(config.energyThreshold)
+        ? config.energyThreshold
+        : 0.02;
+    const rawPoll =
+      typeof config.vadPollIntervalMs === 'number' && Number.isFinite(config.vadPollIntervalMs)
+        ? config.vadPollIntervalMs
+        : 150;
+    this.vadPollIntervalMs = Math.max(20, Math.round(rawPoll));
+    const rawChunk =
+      typeof config.chunkDurationMs === 'number' && Number.isFinite(config.chunkDurationMs)
+        ? config.chunkDurationMs
+        : 4000;
+    this.chunkDurationMs = Math.min(60000, Math.max(50, Math.round(rawChunk)));
+    const rawBaseline =
+      typeof config.baselineIntervalMs === 'number' && Number.isFinite(config.baselineIntervalMs)
+        ? config.baselineIntervalMs
+        : 0;
+    this.baselineIntervalMs = Math.max(0, Math.round(rawBaseline));
     this.onChunk = config.onChunk ?? (() => {});
     this.onStatus = config.onStatus ?? (() => {});
   }
@@ -225,6 +237,9 @@ export class AudioCapture {
         video: false,
       });
     } catch (err) {
+      if (this.stopped || gen !== this.generation) {
+        return false;
+      }
       const name = err instanceof Error ? err.name : '';
       const msg = err instanceof Error ? err.message : String(err);
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
@@ -285,7 +300,34 @@ export class AudioCapture {
           // Reported below if state remains suspended
         }
         if (this.stopped || gen !== this.generation) {
-          this.stop();
+          // Clean up only this invocation's local resources so a newer
+          // concurrent start() is never torn down.
+          if (this.audioContext === ctx) {
+            this.audioContext = null;
+          }
+          try {
+            if ((ctx.state as AudioContextState) !== 'closed') {
+              void ctx.close().catch(() => {});
+            }
+          } catch {
+            // Ignore
+          }
+          track.removeEventListener('mute', this.handleMute);
+          track.removeEventListener('unmute', this.handleUnmute);
+          track.removeEventListener('ended', this.handleEnded);
+          if (this.track === track) {
+            this.track = null;
+          }
+          if (this.stream === stream) {
+            this.stream = null;
+          }
+          stream.getTracks().forEach((t) => {
+            try {
+              t.stop();
+            } catch {
+              // Ignore
+            }
+          });
           return false;
         }
       }
@@ -294,6 +336,8 @@ export class AudioCapture {
           state: 'unavailable',
           detail: 'AudioContext is suspended; browser autoplay policy prevented resume.',
         });
+        this.stop();
+        return false;
       }
       const source = ctx.createMediaStreamSource(stream);
       this.sourceNode = source;

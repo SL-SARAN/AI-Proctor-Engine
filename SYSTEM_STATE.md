@@ -1,6 +1,6 @@
 # System State
 
-Last updated: 2026-08-20 (turn 10: e2e smoke test)
+Last updated: 2026-12-28 (Option 1: CI, migration guard, env template, and doc alignment)
 
 This file is the single source of truth for "where the AI Proctoring
 Engine is right now." Read this first at the start of every session
@@ -13,12 +13,13 @@ that has not been verified against `docs/`, the source tree, or
 
 ## 1. Current implementation state
 
-The v1 product is at the **data-model layer with audit reconciliation
-and a real-engine CI gate**. The locked v1 architecture describes a
-full 7-layer system (ingestion, preprocessing, inference, fusion,
-evidence, orchestration, plus the data model). Of those, only the
-data model is realized as code. Everything above it is described in
-design docs but is not built.
+All core backend layers (data model, migrations `0001`→`0006`, LTI 1.3,
+WebSocket, preprocessing, inference, fusion, evidence, orchestration,
+LMS outbox), the browser client (capture, inference, offline buffer,
+evidence upload, VAD-gated audio capture), and the Cloudflare Durable
+Objects edge gateway are implemented on `main` (test counts: see CI).
+The remaining unchecked items are operational/runtime wiring and live
+Kubernetes deployment.
 
 | Layer | Code state | Design doc |
 |---|---|---|
@@ -27,11 +28,11 @@ design docs but is not built.
 | Audit reconciliation migration | **Implemented** | `migrations/versions/20260718_0002_audit_reconciliation.py` |
 | Boundary / integrity unit tests (SQLite) | **Implemented (19 cases)** | `tests/test_models.py` |
 | PostgreSQL integration tests | **Implemented (12 cases)** | `tests/integration/test_postgres_immutability.py` |
-| GitHub Actions CI (unit + integration + build) | **Implemented** | `.github/workflows/ci.yml` |
+| GitHub Actions CI (unit + integration + build + client + gateway) | **Implemented** | `.github/workflows/ci.yml` |
 | Docker image + local compose | **Implemented** | `Dockerfile`, `docker-compose.yml` |
 | Kubernetes manifest set | **Implemented** | `k8s/00-...` through `k8s/10-...` |
 | Deployment topology doc | **Implemented** | `docs/DEPLOYMENT.md` |
-| FastAPI application shell (health endpoint only) | **Implemented** | `src/proctoring_engine/api.py` |
+| FastAPI application shell (mounts LTI, WS, orchestration, client) | **Implemented** | `src/proctoring_engine/api.py` |
 | AdminUser table + admin-identity resolution | **Implemented (part of initial schema)** | `src/proctoring_engine/models.py` — `AdminUser` is created by the initial migration's `Base.metadata.create_all` |
 | LTI 1.3 foundation (config, claims, roles, state store, session token, OIDC discovery, JWKS fetcher) | **Implemented (turn N, 70 unit tests)** | `src/proctoring_engine/lti/` |
 | LTI 1.3 launch routes + `process_launch` service + OIDC test double + PostgreSQL integration tests | **Implemented (turn N+1, 134 unit + 9 integration tests)** | `src/proctoring_engine/lti/routes.py`, `src/proctoring_engine/lti/service.py`, `tests/integration/test_lti_launch.py` |
@@ -795,5 +796,52 @@ it to mark progress and to identify the next single atomic layer.
       field that would distinguish "library not installed" from
       "looks like impersonation" was never built (grep-verified
       absent) — the identity-match parked item remains parked.
+- [x] Step A (`d24a654`) — `SELECT ... FOR UPDATE` row-level locking
+      inside `apply_transition`, verified against live PostgreSQL 15.
+- [x] Step B (`2f954e0`) — Step A rollback guards, Layer 1 Redis WS
+      single-connection lease (`4010`, Lua compare-and-expire/delete,
+      pong-driven heartbeat closing `4007`), Layer 2 student-level
+      active-exam lock (`409 active_session_exists`), and
+      `_activate_session` `Participant FOR UPDATE` guard.
+- [x] Step C (`39473a2`) — `SessionAggregator` snapshot serialization
+      (`to_snapshot()` / `from_snapshot()`), `RedisAggregatorStateStore`
+      (6 h TTL, `allow_nan=False`), Postgres fallback
+      (`rehydrate_snapshot_from_db()`), `last_reinstate_id` scoping, and
+      `FlagPersistenceWorker` drain-on-stop fix.
+- [x] Step D (`18f52f7`) — Client bounded FIFO `OfflineBuffer` (60
+      entries / 10 MiB) strictly gated after `session_ready`,
+      capture-time `Date.now()` timestamps, chronological reconnect
+      drain, synchronous `pagehide` / kill-switch evidence upload, and
+      `CaptureLoop` `stopRequested` guard.
+- [x] Step E (`9459a21`) — `post_seal_evidence` auth/ownership/retention
+      hardening, `PolicySnapshot.default_hardcoded()` swap boundary,
+      `active_in_live_ws` honesty flag, `USE_HARDCODED_POLICY` boot
+      guard blocking `staging`/`prod`/`production`, and custom
+      `PolicySnapshot` + exemption `/ws` test.
+- [x] Step F (`4b83859`) — Transactional LMS callback outbox
+      (`lms_delivery_outbox`, migration `20261228_0006`),
+      `FOR UPDATE SKIP LOCKED` `LmsDeliveryWorker`, `Idempotency-Key`,
+      exponential backoff, dead-lettering, proctor endpoints, and
+      learner-safe masking.
+- [x] Step G (`c864b79`) — VAD-gated browser `AudioCapture`
+      (`webm_opus`/`ogg_opus` chunking, graceful permission/track
+      handling, `OfflineBuffer` integration), wire contract (`encoding`,
+      `chunk_duration_ms`, `audio_status`), `pcm16_be` decoding,
+      non-flagging `audio_status`, and `TelemetryEvent` metadata
+      persistence.
+- [x] Option 1 (CI / migration guard / env / docs alignment) —
+      added `gateway` job to `.github/workflows/ci.yml`, made
+      `gateway/test/gateway-e2e.test.ts` cross-platform, fixed
+      case-sensitivity and `IF NOT EXISTS` handling in
+      `tests/test_migration_chain.py`, completed `.env.example`,
+      aligned stale `kill_switch` reason strings, polished 4 minor
+      `audio-capture.ts` edge cases, and synced cross-cutting docs.
+- [ ] Server-side Opus/WebM → PCM transcoding (`ffmpeg`/`libopus`) for
+      `webrtcvad`
+- [ ] Live DB/Redis `PolicyConfig` lookup wired into `/ws` (removing
+      `USE_HARDCODED_POLICY` in non-dev)
+- [ ] Operational runtime wiring (`proctoring_engine.worker` entrypoint,
+      retention CronJob, `/metrics`, KMS envelope encryption, `k8s/`
+      Redis/LTI/ML manifest updates, `_AlwaysZeroBackend` replacement)
 - [ ] Production deployment (k8s cluster provisioned, end-to-end
       smoke test on a live cluster)
