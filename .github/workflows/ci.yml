@@ -239,6 +239,11 @@ jobs:
           print('runtime face_recognition OK:', result)
           "
 
+      - name: Verify ML model artifacts exist in runtime image
+        run: |
+          docker run --rm proctoring-engine:ci-smoke \
+            python -m proctoring_engine.inference.model_manifest verify --dest /models
+
   client:
     name: Client tests + build
     runs-on: ubuntu-latest

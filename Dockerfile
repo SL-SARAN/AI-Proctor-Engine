@@ -84,6 +84,22 @@ RUN pip install --upgrade "pip==25.0.1" \
 
 
 # ----------------------------------------------------------------------
+# ML model fetcher stage (pure stdlib; SHA-256 verified)
+# ----------------------------------------------------------------------
+FROM python:${PYTHON_VERSION}-slim AS model-fetcher
+
+ARG BAKE_ML_MODELS=true
+WORKDIR /build
+COPY src/proctoring_engine/inference/model_manifest.py ./model_manifest.py
+RUN mkdir -p /models \
+    && if [ "$BAKE_ML_MODELS" = "true" ]; then \
+        python model_manifest.py fetch --dest /models \
+        && python model_manifest.py verify --dest /models; \
+    else \
+        echo "Skipping ML model baking (BAKE_ML_MODELS=$BAKE_ML_MODELS)"; \
+    fi
+
+# ----------------------------------------------------------------------
 # Runtime stage
 # ----------------------------------------------------------------------
 FROM python:${PYTHON_VERSION}-slim AS runtime
@@ -92,7 +108,12 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     APP_HOME=/app \
-    PORT=8000
+    PORT=8000 \
+    MP_FACE_DETECTOR_BUNDLE=/models/blaze_face_short_range.tflite \
+    MP_FACE_LANDMARKER_BUNDLE=/models/face_landmarker.task \
+    YOLO_WEIGHTS_PATH=/models/yolov8n.pt \
+    LIVENESS_MODEL_PATH=/models/minifasnet \
+    YOLO_CONFIG_DIR=/tmp
 
 # Install only the runtime system dependencies. libpq5 (not libpq-dev) is
 # the runtime shared library that psycopg needs to talk to PostgreSQL.
@@ -124,6 +145,10 @@ COPY --chown=proctoring:proctoring migrations ./migrations
 # Copy the client bundle from the Node.js build stage. Served by FastAPI
 # StaticFiles at /client/ — same TLS termination as the backend.
 COPY --chown=proctoring:proctoring --from=client-builder /client-build/dist ./client-dist
+
+# Copy SHA-256-verified ML model artifacts (empty when built with
+# --build-arg BAKE_ML_MODELS=false for air-gapped PVC/volume mounts).
+COPY --chown=proctoring:proctoring --from=model-fetcher /models /models
 
 USER proctoring
 

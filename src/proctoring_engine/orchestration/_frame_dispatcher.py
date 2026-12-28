@@ -260,21 +260,22 @@ class FrameDispatcher:
         # frame arrival; drives the scheduler's frame_seq parameter).
         self._heavy_frame_seq: int = 0
 
-        # Identity-match backend — chosen at runtime if the dlib
-        # backend is importable; otherwise identity-match runs a
-        # no-op backend that always returns a zero vector (so
-        # similarity against the enrollment vector is 0, well below
-        # any threshold — correct fail-closed behaviour in dev).
+        # Identity-match backend — constructed only when face_recognition is
+        # importable. The WebSocket handshake (websocket/routes.py) already
+        # fails closed with close code 4008 when face_recognition is missing
+        # unless an approved IdentityVerificationOverrideRequest exists.
+        # When unavailable here (approved-override path or unit tests), leave
+        # the backend unset so identity matching is skipped cleanly rather
+        # than emitting fabricated zero-vector mismatch flags.
         try:
-            self._identity_backend: IdentityBackend = FaceRecognitionBackend()
+            self._identity_backend: IdentityBackend | None = FaceRecognitionBackend()
         except ImportError:
             logger.warning(
-                "face_recognition not available; identity-match will be "
-                "a no-op (similarity always 0.0). Install "
-                "face_recognition per the Dockerfile / "
-                "pyproject.toml to enable real identity matching."
+                "face_recognition not available; identity-match is disabled "
+                "for this dispatcher. Install face_recognition per the "
+                "Dockerfile to enable real identity matching."
             )
-            self._identity_backend = _AlwaysZeroBackend()
+            self._identity_backend = None
 
         # Runners — lazily initialised (heavy model loads).
         self._face_landmarker: FaceLandmarkerRunner | None = None
@@ -397,7 +398,9 @@ class FrameDispatcher:
             )
         return self._audio_vad
 
-    def _ensure_identity_runner(self) -> IdentityMatchRunner:
+    def _ensure_identity_runner(self) -> IdentityMatchRunner | None:
+        if self._identity_backend is None:
+            return None
         if self._identity_runner is None:
             self._identity_runner = IdentityMatchRunner(self._identity_backend)
         return self._identity_runner
@@ -615,40 +618,36 @@ class FrameDispatcher:
                 self._emit(decisions)
 
         if decision.should_run(InferenceModality.IDENTITY_MATCH):
-            # If the landmarker didn't run this frame, skip identity
-            # (no way to crop without landmarks).  We could fall back
-            # to running it now, but a single missed identity check
-            # is acceptable — the next scheduled frame will retry.
+            # Check backend availability first and use nested ifs (no early
+            # return) so skipping identity matching never suppresses LIVENESS
+            # on the same scheduled heavy frame.
+            identity_runner = self._ensure_identity_runner()
             enrollment = (
                 self._config.enrollment_embedding
                 if self._config.enrollment_embedding is not None
                 else self._config.context.enrollment_embedding
             )
-            if landmarker_result is None or enrollment is None:
-                return
-
-            face_rgb = _extract_face_crop_for_identity(frame, landmarker_result)
-            if face_rgb is None:
-                # No usable landmarks → no face crop → can't verify
-                # identity this frame.  Same skip semantics.
-                return
-
-            identity_runner = self._ensure_identity_runner()
-            try:
-                identity_result = identity_runner.run(
-                    face_rgb,
-                    enrollment,
-                    similarity_threshold=self._config.policy_snapshot.identity_similarity_threshold,
-                )
-            except Exception:
-                logger.exception("IdentityMatchRunner.run failed.")
-                self._error_count += 1
-                return
-
-            decisions = self.aggregator.process_identity_match(
-                identity_result, telemetry_event_id=telemetry_event_id
-            )
-            self._emit(decisions)
+            if (
+                identity_runner is not None
+                and landmarker_result is not None
+                and enrollment is not None
+            ):
+                face_rgb = _extract_face_crop_for_identity(frame, landmarker_result)
+                if face_rgb is not None:
+                    try:
+                        identity_result = identity_runner.run(
+                            face_rgb,
+                            enrollment,
+                            similarity_threshold=self._config.policy_snapshot.identity_similarity_threshold,
+                        )
+                    except Exception:
+                        logger.exception("IdentityMatchRunner.run failed.")
+                        self._error_count += 1
+                    else:
+                        decisions = self.aggregator.process_identity_match(
+                            identity_result, telemetry_event_id=telemetry_event_id
+                        )
+                        self._emit(decisions)
 
         if decision.should_run(InferenceModality.LIVENESS) and self._liveness_runner is not None:
             # Liveness needs the uncropped BGR frame and a pixel bbox
@@ -942,31 +941,3 @@ def _extract_face_crop_for_identity(
     # dlib expects RGB; the frame is BGR (preprocessing layer's native
     # format).
     return cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-
-
-# ---------------------------------------------------------------------------
-# Fallback identity backend (dev environments without face_recognition)
-# ---------------------------------------------------------------------------
-
-
-class _AlwaysZeroBackend(IdentityBackend):
-    """Fallback identity backend for dev environments without face_recognition.
-
-    ``embed`` returns a zero vector so ``compute_cosine_similarity``
-    against any enrollment vector is always 0.0 — well below any
-    plausible threshold.  This means identity-match in dev
-    environments fires the CRITICAL path on the first sampled window,
-    which is the correct fail-closed behaviour (no real
-    face_recognition = no identity verification).
-    """
-
-    def embed(self, face_rgb: np.ndarray) -> list[float]:
-        return [0.0] * 128
-
-    @property
-    def model_name(self) -> str:
-        return "always-zero-fallback"
-
-    @property
-    def embedding_dim(self) -> int:
-        return 128

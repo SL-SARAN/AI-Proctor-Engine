@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 MP_FACE_DETECTOR_BUNDLE_ENV: Final[str] = "MP_FACE_DETECTOR_BUNDLE"
-"""Environment variable that must point to the ``.task`` model bundle."""
+"""Environment variable pointing to the BlazeFace ``.tflite`` model file."""
 
 # Event type strings emitted by this module.
 EVENT_ONE_FACE: Final[str] = "one_face"
@@ -107,7 +107,7 @@ class FaceDetectorRunner:
             raise EnvironmentError(
                 f"The {MP_FACE_DETECTOR_BUNDLE_ENV} environment variable "
                 f"is not set and no model_bundle_path was provided. "
-                f"Download the .task model bundle from "
+                f"Download the BlazeFace .tflite model file from "
                 f"storage.googleapis.com and set the env var."
             )
         if not os.path.isfile(model_bundle_path):

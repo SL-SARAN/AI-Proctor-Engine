@@ -59,8 +59,11 @@ data:
   # when the seal request omits one explicitly (30 days = 2592000s).
   ORCHESTRATION_RETENTION_DEFAULT_SECONDS: "2592000"
 
-  # Server-side ML model artifact paths (mount or bake into the container image).
-  # Note: LIVENESS_MODEL_PATH points to a directory containing MiniFASNetV2.onnx.
+  # Server-side ML model artifact paths (baked into /models by the Dockerfile
+  # model-fetcher stage by default, or mount a volume when building with
+  # --build-arg BAKE_ML_MODELS=false).
+  # Note: LIVENESS_MODEL_PATH points to a directory containing minifasnet_v2.onnx
+  # (the filename uniface.model_store.verify_model_weights expects).
   MP_FACE_DETECTOR_BUNDLE: "/models/blaze_face_short_range.tflite"
   MP_FACE_LANDMARKER_BUNDLE: "/models/face_landmarker.task"
   YOLO_WEIGHTS_PATH: "/models/yolov8n.pt"
