@@ -33,7 +33,7 @@ import logging
 import math
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Final
+from typing import Any, Collection, Final
 
 from proctoring_engine.inference._types import (
     AudioVadResult,
@@ -133,6 +133,31 @@ class PolicySnapshot:
         """Return the weight for a given rule code (default 1.0)."""
         return self.score_weights.get(rule_code, 1.0)
 
+    @classmethod
+    def default_hardcoded(cls) -> "PolicySnapshot":
+        # TODO(PRE-PILOT): Replace this single hardcoded swap boundary with a
+        # DB/Redis PolicyConfig lookup by ExamSession.policy_config_id (managed
+        # via POST /admin/policy-config) and set USE_HARDCODED_POLICY=false in
+        # staging/prod.
+        return cls(
+            terminate_on_second_face=True,
+            second_face_confirmation_frames=3,
+            gaze_min_duration_ms=800,
+            gaze_window_seconds=300,
+            gaze_warning_limit=3,
+            gaze_termination_limit=8,
+            medium_score_termination_threshold=10.0,
+            medium_score_action=MediumScoreAction.AUTO_TERMINATE,
+            liveness_check_enabled=False,
+            liveness_check_action=None,
+            liveness_score_threshold=0.5,
+            liveness_confirmation_frames=3,
+            identity_similarity_threshold=0.6,
+            identity_confirmation_frames=3,
+            audio_noise_floor_dbfs=-30.0,
+            audio_speech_ratio_threshold=0.3,
+        )
+
 
 # ---------------------------------------------------------------------------
 # SessionContext — session-level metadata the aggregator needs
@@ -152,12 +177,20 @@ class SessionContext:
     exam_reference: str
     policy_config_id: uuid.UUID
 
-    # From ExamSession
+    # From ExamSession (string enum value matching ReferenceMaterialPolicy:
+    # "closed_book", "open_book", or "specific_list").
     allowed_reference_materials: str = "closed_book"
     permitted_material_details: dict[str, Any] = field(default_factory=dict)
 
-    # Pre-loaded exemptions for this participant
-    exemptions: list[ExemptionRecord] = field(default_factory=list)
+    # Pre-loaded accommodation exemptions for this participant (immutable default).
+    exemptions: Collection[ExemptionRecord] = field(default_factory=frozenset)
+
+    # Optional enrollment embedding for identity matching.
+    enrollment_embedding: list[float] | None = None
+
+    # PolicySnapshot resolved at /ws session initialization so downstream
+    # evaluators never need to read module-level policy constants.
+    policy_snapshot: PolicySnapshot | None = None
 
 
 # ---------------------------------------------------------------------------

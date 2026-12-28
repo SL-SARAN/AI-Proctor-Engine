@@ -188,6 +188,11 @@ def seal_evidence_for_flag(
         raise EvidenceAlreadySealedError(
             f"flag {request.flag_id!s} does not exist"
         )
+    if flag.exam_session_id != request.exam_session_id:
+        raise PermissionError(
+            f"flag {request.flag_id!s} does not belong to session "
+            f"{request.exam_session_id!s}"
+        )
 
     # The wire request may carry an explicit retention horizon; if
     # not, fall back to the deployment's default.  Normalize naive

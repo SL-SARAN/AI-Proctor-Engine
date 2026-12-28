@@ -200,11 +200,17 @@ class PolicyConfigResponse(BaseModel):
     identity_confirmation_frames: int
     audio_noise_floor_dbfs: float
     audio_speech_ratio_threshold: float
+    active_in_live_ws: bool = False
     created_by_id: uuid.UUID | None
     created_at: datetime
 
     @classmethod
-    def from_orm(cls, orm: Any) -> "PolicyConfigResponse":
+    def from_orm(
+        cls,
+        orm: Any,
+        *,
+        active_in_live_ws: bool = False,
+    ) -> "PolicyConfigResponse":
         return cls(
             id=orm.id,
             name=orm.name,
@@ -232,6 +238,7 @@ class PolicyConfigResponse(BaseModel):
             identity_confirmation_frames=orm.identity_confirmation_frames,
             audio_noise_floor_dbfs=float(orm.audio_noise_floor_dbfs),
             audio_speech_ratio_threshold=float(orm.audio_speech_ratio_threshold),
+            active_in_live_ws=active_in_live_ws,
             created_by_id=orm.created_by_id,
             created_at=orm.created_at,
         )

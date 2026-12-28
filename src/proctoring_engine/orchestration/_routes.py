@@ -42,8 +42,11 @@ import logging
 import uuid as _uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
+
+from proctoring_engine.config import get_settings
+from proctoring_engine.lti.roles import AppRole
 
 from fastapi import (
     APIRouter,
@@ -161,6 +164,7 @@ class _OrchestrationDeps:
     lti_settings: LtiSettings
     get_db: Callable[[], Session]
     evidence_store: EvidenceStore
+    live_ws_policy_wired: bool = False
 
     @property
     def default_retention_seconds(self) -> int:
@@ -339,7 +343,16 @@ def build_orchestration_router(deps: _OrchestrationDeps) -> APIRouter:
             )
         except PolicyVersioningError as exc:
             raise _http_error("policy_versioning_error", str(exc)) from exc
-        return PolicyConfigResponse.from_orm(result.new_policy)
+        live_ws = bool(
+            deps.live_ws_policy_wired
+            and not get_settings().use_hardcoded_policy
+            and result.new_policy.is_active
+            and result.new_policy.retired_at is None
+        )
+        return PolicyConfigResponse.from_orm(
+            result.new_policy,
+            active_in_live_ws=live_ws,
+        )
 
     @router.get(
         "/admin/policy-config",
@@ -350,7 +363,18 @@ def build_orchestration_router(deps: _OrchestrationDeps) -> APIRouter:
         _admin: Any = Depends(admin_role_dep),
     ) -> list[PolicyConfigResponse]:
         rows = list_policy_configs(deps.get_db(), is_active=is_active)
-        return [PolicyConfigResponse.from_orm(row) for row in rows]
+        env_live = bool(
+            deps.live_ws_policy_wired and not get_settings().use_hardcoded_policy
+        )
+        return [
+            PolicyConfigResponse.from_orm(
+                row,
+                active_in_live_ws=bool(
+                    env_live and row.is_active and row.retired_at is None
+                ),
+            )
+            for row in rows
+        ]
 
     # ------------------------------------------------------------------
     # /admin/accommodation-exemptions
@@ -619,7 +643,17 @@ def build_orchestration_router(deps: _OrchestrationDeps) -> APIRouter:
         capture_ended_at: datetime | None = Query(default=None),
         retention_expires_at: datetime | None = Query(default=None),
         blob: UploadFile = File(...),
+        ctx: tuple[Any, ExamSession] = Depends(session_owner_dep),
     ) -> SealEvidenceApiResponse:
+        claims, _exam_session = ctx
+        # For learners, require the token's session_id claim to match the URL
+        # session_id so a token from session A cannot seal blobs on session B.
+        if claims.role == AppRole.LEARNER and claims.session_id != str(session_id):
+            raise _http_error(
+                "not_authorized",
+                "the session token does not match the target session",
+            )
+
         # Validate the metadata via the Pydantic schema so the wire
         # shape is locked even if a client passes an unexpected
         # ``artifact_type`` literal.
@@ -644,6 +678,13 @@ def build_orchestration_router(deps: _OrchestrationDeps) -> APIRouter:
                 },
             ) from exc
 
+        effective_retention = (
+            payload.retention_expires_at
+            if payload.retention_expires_at is not None
+            else datetime.now(timezone.utc)
+            + timedelta(seconds=deps.default_retention_seconds)
+        )
+
         blob_bytes = await blob.read()
         db = deps.get_db()
         try:
@@ -658,16 +699,19 @@ def build_orchestration_router(deps: _OrchestrationDeps) -> APIRouter:
                     blob=blob_bytes,
                     capture_started_at=payload.capture_started_at,
                     capture_ended_at=payload.capture_ended_at,
-                    retention_expires_at=payload.retention_expires_at
-                    or datetime.now(timezone.utc),
+                    retention_expires_at=effective_retention,
                 ),
                 default_retention_seconds=deps.default_retention_seconds,
                 now=datetime.now(timezone.utc),
             )
+        except PermissionError as exc:
+            raise _http_error("not_authorized", str(exc)) from exc
         except EvidenceAlreadySealedError as exc:
             raise _http_error("evidence_already_sealed", str(exc)) from exc
         except EvidenceBlobTooLargeError as exc:
             raise _http_error("evidence_blob_too_large", str(exc)) from exc
+        finally:
+            db.close()
 
         return SealEvidenceApiResponse(
             evidence_artifact_id=result.artifact.id,

@@ -153,6 +153,8 @@ class _WsRouterDeps:
     kill_switch_close_grace_seconds: float = 5.0
     lease_store: ConnectionLeaseStore | None = None
     agg_state_store: AggregatorStateStore | None = None
+    policy_snapshot_factory: Callable[[], Any] | None = None
+    exemptions_factory: Callable[[_uuid.UUID], Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -601,6 +603,14 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                 participant_id = exam_session.participant_id
                 exam_reference = exam_session.exam_reference
                 policy_config_id = exam_session.policy_config_id
+                allowed_reference_materials = (
+                    exam_session.allowed_reference_materials.value
+                    if hasattr(exam_session.allowed_reference_materials, "value")
+                    else str(exam_session.allowed_reference_materials)
+                )
+                permitted_material_details = dict(
+                    exam_session.permitted_material_details or {}
+                )
             finally:
                 db.close()
 
@@ -630,29 +640,28 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                 FrameDispatcherConfig,
             )
 
-            policy_snapshot = PolicySnapshot(
-                terminate_on_second_face=True,
-                second_face_confirmation_frames=3,
-                gaze_min_duration_ms=800,
-                gaze_window_seconds=300,
-                gaze_warning_limit=3,
-                gaze_termination_limit=8,
-                medium_score_termination_threshold=10.0,
-                medium_score_action="auto_terminate",
-                liveness_check_enabled=False,
-                liveness_check_action=None,
-                liveness_score_threshold=0.5,
-                liveness_confirmation_frames=3,
-                identity_similarity_threshold=0.6,
-                identity_confirmation_frames=3,
-                audio_noise_floor_dbfs=-30.0,
-                audio_speech_ratio_threshold=0.3,
+            # Single swap boundary: replace PolicySnapshot.default_hardcoded()
+            # once DB/Redis PolicyConfig lookup is enabled pre-pilot.
+            policy_snapshot = (
+                deps.policy_snapshot_factory()
+                if deps.policy_snapshot_factory is not None
+                else PolicySnapshot.default_hardcoded()
+            )
+            exemptions = (
+                deps.exemptions_factory(participant_id)
+                if deps.exemptions_factory is not None
+                else frozenset()
             )
             context = SessionContext(
                 exam_session_id=_uuid.UUID(claims.session_id),
                 participant_id=participant_id,
                 exam_reference=exam_reference,
                 policy_config_id=policy_config_id,
+                allowed_reference_materials=allowed_reference_materials,
+                permitted_material_details=permitted_material_details,
+                exemptions=exemptions,
+                enrollment_embedding=None,
+                policy_snapshot=policy_snapshot,
             )
             from proctoring_engine.fusion.state_store import (
                 clear_termination_flags_for_reinstate,

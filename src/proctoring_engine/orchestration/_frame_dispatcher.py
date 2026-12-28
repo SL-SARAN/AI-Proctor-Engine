@@ -619,7 +619,12 @@ class FrameDispatcher:
             # (no way to crop without landmarks).  We could fall back
             # to running it now, but a single missed identity check
             # is acceptable — the next scheduled frame will retry.
-            if landmarker_result is None or self._config.enrollment_embedding is None:
+            enrollment = (
+                self._config.enrollment_embedding
+                if self._config.enrollment_embedding is not None
+                else self._config.context.enrollment_embedding
+            )
+            if landmarker_result is None or enrollment is None:
                 return
 
             face_rgb = _extract_face_crop_for_identity(frame, landmarker_result)
@@ -632,7 +637,7 @@ class FrameDispatcher:
             try:
                 identity_result = identity_runner.run(
                     face_rgb,
-                    self._config.enrollment_embedding,
+                    enrollment,
                     similarity_threshold=self._config.policy_snapshot.identity_similarity_threshold,
                 )
             except Exception:

@@ -37,7 +37,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
-from proctoring_engine.config import get_settings
+from proctoring_engine.config import assert_policy_config_safe, get_settings
 from proctoring_engine.evidence import (
     EvidenceStore,
     EvidenceStoreSettings,
@@ -167,6 +167,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     http_client: httpx.AsyncClient | None = None
     redis_client: object | None = None
     redis_sync_client: object | None = None
+
+    # ---- Pre-pilot safety guard ----------------------------------------
+    # Fail fast before mounting routers if staging/prod runs with the
+    # hardcoded PolicySnapshot default enabled.
+    assert_policy_config_safe(get_settings())
 
     # ---- Database session factory --------------------------------------
     # Install the production SessionLocal factory unless a caller/test

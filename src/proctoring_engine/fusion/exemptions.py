@@ -21,7 +21,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Final
+from typing import Final, Iterable
 
 
 # ---------------------------------------------------------------------------
@@ -70,7 +70,7 @@ def find_matching_exemption(
     object_class: str,
     exam_reference: str,
     now: datetime,
-    exemptions: list[ExemptionRecord],
+    exemptions: Iterable[ExemptionRecord],
 ) -> ExemptionRecord | None:
     """Find the first active exemption matching the detection.
 

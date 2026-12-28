@@ -631,6 +631,7 @@ def test_e2e_second_person_triggers_termination(
         blob = _evidence_jpeg_bytes()
         seal_response = e2e_client.post(
             f"/sessions/{session_id}/flags/{flag.id}/evidence",
+            headers={"Authorization": f"Bearer {session_token}"},
             params={
                 "artifact_type": "frame",
                 "media_type": "image/jpeg",
