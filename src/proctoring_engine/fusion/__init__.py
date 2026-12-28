@@ -64,6 +64,21 @@ from proctoring_engine.fusion.book_severity import (
     should_flag_book,
 )
 
+# --- Policy config lookup & caching ---
+from proctoring_engine.fusion.policy_store import (
+    DEFAULT_POLICY_CACHE_KEY_PREFIX,
+    DEFAULT_POLICY_CACHE_TTL_SECONDS,
+    InMemoryPolicyConfigCache,
+    PolicyConfigCache,
+    RedisPolicyConfigCache,
+    invalidate_policy_cache_keys,
+    load_enrollment_embedding,
+    load_exemptions_for_participant,
+    load_policy_snapshot_for_session,
+    policy_cache_key_for_id,
+    policy_cache_key_for_name,
+)
+
 __all__ = [
     # Types
     "FlagDecision",
@@ -88,4 +103,16 @@ __all__ = [
     "BOOK_FLAG_SEVERITY",
     "BOOK_RULE_CODE",
     "should_flag_book",
+    # Policy config lookup & caching
+    "DEFAULT_POLICY_CACHE_KEY_PREFIX",
+    "DEFAULT_POLICY_CACHE_TTL_SECONDS",
+    "InMemoryPolicyConfigCache",
+    "PolicyConfigCache",
+    "RedisPolicyConfigCache",
+    "invalidate_policy_cache_keys",
+    "load_enrollment_embedding",
+    "load_exemptions_for_participant",
+    "load_policy_snapshot_for_session",
+    "policy_cache_key_for_id",
+    "policy_cache_key_for_name",
 ]

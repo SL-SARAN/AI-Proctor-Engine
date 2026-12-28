@@ -43,7 +43,10 @@ import uuid as _uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from proctoring_engine.fusion.policy_store import PolicyConfigCache
 
 from proctoring_engine.config import get_settings
 from proctoring_engine.lti.roles import AppRole
@@ -172,6 +175,7 @@ class _OrchestrationDeps:
     get_db: Callable[[], Session]
     evidence_store: EvidenceStore
     live_ws_policy_wired: bool = False
+    policy_cache: PolicyConfigCache | None = None
 
     @property
     def default_retention_seconds(self) -> int:
@@ -423,25 +427,50 @@ def build_orchestration_router(deps: _OrchestrationDeps) -> APIRouter:
         request: CreatePolicyConfigRequest = Body(...),
         admin: Any = Depends(admin_role_dep),
     ) -> PolicyConfigResponse:
+        db = deps.get_db()
         try:
             result = create_policy_version(
-                deps.get_db(),
+                db,
                 request=request,
                 created_by=admin,
                 now=datetime.now(timezone.utc),
             )
+            new_policy_id = result.new_policy.id
+            new_policy_name = result.new_policy.name
+            superseded_id = result.superseded_previous_id
+            new_is_active = bool(
+                result.new_policy.is_active and result.new_policy.retired_at is None
+            )
+            response_model = PolicyConfigResponse.from_orm(
+                result.new_policy,
+                active_in_live_ws=bool(
+                    deps.live_ws_policy_wired
+                    and not get_settings().use_hardcoded_policy
+                    and new_is_active
+                ),
+            )
         except PolicyVersioningError as exc:
             raise _http_error("policy_versioning_error", str(exc)) from exc
-        live_ws = bool(
-            deps.live_ws_policy_wired
-            and not get_settings().use_hardcoded_policy
-            and result.new_policy.is_active
-            and result.new_policy.retired_at is None
-        )
-        return PolicyConfigResponse.from_orm(
-            result.new_policy,
-            active_in_live_ws=live_ws,
-        )
+        finally:
+            db.close()
+
+        # Invalidate Redis/in-memory cache immediately after commit so new
+        # sessions pick up the updated policy without waiting for TTL expiry.
+        if deps.policy_cache is not None:
+            from proctoring_engine.fusion.policy_store import (
+                invalidate_policy_cache_keys,
+            )
+
+            affected_ids = [new_policy_id]
+            if superseded_id is not None:
+                affected_ids.append(superseded_id)
+            invalidate_policy_cache_keys(
+                deps.policy_cache,
+                policy_ids=affected_ids,
+                policy_names=(new_policy_name,),
+            )
+
+        return response_model
 
     @router.get(
         "/admin/policy-config",
@@ -451,7 +480,11 @@ def build_orchestration_router(deps: _OrchestrationDeps) -> APIRouter:
         is_active: bool | None = Query(default=None),
         _admin: Any = Depends(admin_role_dep),
     ) -> list[PolicyConfigResponse]:
-        rows = list_policy_configs(deps.get_db(), is_active=is_active)
+        db = deps.get_db()
+        try:
+            rows = list_policy_configs(db, is_active=is_active)
+        finally:
+            db.close()
         env_live = bool(
             deps.live_ws_policy_wired and not get_settings().use_hardcoded_policy
         )

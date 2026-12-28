@@ -141,10 +141,11 @@ class PolicySnapshot:
 
     @classmethod
     def default_hardcoded(cls) -> "PolicySnapshot":
-        # TODO(PRE-PILOT): Replace this single hardcoded swap boundary with a
-        # DB/Redis PolicyConfig lookup by ExamSession.policy_config_id (managed
-        # via POST /admin/policy-config) and set USE_HARDCODED_POLICY=false in
-        # staging/prod.
+        # Used when ``USE_HARDCODED_POLICY=true`` (local dev/tests).
+        # The boot guard in ``config.assert_policy_config_safe`` forbids
+        # ``USE_HARDCODED_POLICY=true`` in staging/prod; when false, the
+        # WebSocket handshake loads ``PolicyConfig`` via
+        # ``fusion.policy_store.load_policy_snapshot_for_session``.
         return cls(
             terminate_on_second_face=True,
             second_face_confirmation_frames=3,
@@ -162,6 +163,143 @@ class PolicySnapshot:
             identity_confirmation_frames=3,
             audio_noise_floor_dbfs=-30.0,
             audio_speech_ratio_threshold=0.3,
+        )
+
+    @classmethod
+    def from_orm(cls, policy: Any) -> "PolicySnapshot":
+        """Build an immutable ``PolicySnapshot`` from a ``PolicyConfig`` row."""
+        extra = getattr(policy, "extra_rules", None)
+        raw_weights = extra.get("score_weights") if isinstance(extra, dict) else None
+        score_weights: dict[str, float] = {}
+        if isinstance(raw_weights, dict):
+            for k, v in raw_weights.items():
+                if (
+                    isinstance(k, str)
+                    and isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(float(v))
+                ):
+                    score_weights[k] = float(v)
+
+        raw_med = policy.medium_score_action
+        med_action = (
+            raw_med
+            if isinstance(raw_med, MediumScoreAction)
+            else MediumScoreAction(str(raw_med))
+        )
+        raw_live = policy.liveness_check_action
+        live_action = (
+            None
+            if raw_live is None
+            else (
+                raw_live
+                if isinstance(raw_live, LivenessAction)
+                else LivenessAction(str(raw_live))
+            )
+        )
+        return cls(
+            terminate_on_second_face=bool(policy.terminate_on_second_face),
+            second_face_confirmation_frames=int(
+                policy.second_face_confirmation_frames
+            ),
+            gaze_min_duration_ms=int(policy.gaze_min_duration_ms),
+            gaze_window_seconds=int(policy.gaze_window_seconds),
+            gaze_warning_limit=int(policy.gaze_warning_limit),
+            gaze_termination_limit=int(policy.gaze_termination_limit),
+            medium_score_termination_threshold=float(
+                policy.medium_score_termination_threshold
+            ),
+            medium_score_action=med_action,
+            liveness_check_enabled=bool(policy.liveness_check_enabled),
+            liveness_check_action=live_action,
+            liveness_score_threshold=float(policy.liveness_score_threshold),
+            liveness_confirmation_frames=int(policy.liveness_confirmation_frames),
+            identity_similarity_threshold=float(
+                policy.identity_similarity_threshold
+            ),
+            identity_confirmation_frames=int(policy.identity_confirmation_frames),
+            audio_noise_floor_dbfs=float(policy.audio_noise_floor_dbfs),
+            audio_speech_ratio_threshold=float(policy.audio_speech_ratio_threshold),
+            score_weights=score_weights,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this snapshot to a JSON-safe dictionary."""
+        return {
+            "terminate_on_second_face": bool(self.terminate_on_second_face),
+            "second_face_confirmation_frames": int(
+                self.second_face_confirmation_frames
+            ),
+            "gaze_min_duration_ms": int(self.gaze_min_duration_ms),
+            "gaze_window_seconds": int(self.gaze_window_seconds),
+            "gaze_warning_limit": int(self.gaze_warning_limit),
+            "gaze_termination_limit": int(self.gaze_termination_limit),
+            "medium_score_termination_threshold": float(
+                self.medium_score_termination_threshold
+            ),
+            "medium_score_action": self.medium_score_action.value,
+            "liveness_check_enabled": bool(self.liveness_check_enabled),
+            "liveness_check_action": (
+                self.liveness_check_action.value
+                if self.liveness_check_action is not None
+                else None
+            ),
+            "liveness_score_threshold": float(self.liveness_score_threshold),
+            "liveness_confirmation_frames": int(self.liveness_confirmation_frames),
+            "identity_similarity_threshold": float(
+                self.identity_similarity_threshold
+            ),
+            "identity_confirmation_frames": int(self.identity_confirmation_frames),
+            "audio_noise_floor_dbfs": float(self.audio_noise_floor_dbfs),
+            "audio_speech_ratio_threshold": float(self.audio_speech_ratio_threshold),
+            "score_weights": {
+                str(k): float(v) for k, v in self.score_weights.items()
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PolicySnapshot":
+        """Deserialize a snapshot produced by :meth:`to_dict`."""
+        raw_weights = data.get("score_weights") or {}
+        if not isinstance(raw_weights, dict):
+            raise ValueError("score_weights must be a dict")
+        score_weights: dict[str, float] = {}
+        for k, v in raw_weights.items():
+            if (
+                not isinstance(k, str)
+                or not isinstance(v, (int, float))
+                or isinstance(v, bool)
+                or not math.isfinite(float(v))
+            ):
+                raise ValueError(f"invalid score_weights entry: {k!r}={v!r}")
+            score_weights[k] = float(v)
+        raw_live = data.get("liveness_check_action")
+        return cls(
+            terminate_on_second_face=bool(data["terminate_on_second_face"]),
+            second_face_confirmation_frames=int(
+                data["second_face_confirmation_frames"]
+            ),
+            gaze_min_duration_ms=int(data["gaze_min_duration_ms"]),
+            gaze_window_seconds=int(data["gaze_window_seconds"]),
+            gaze_warning_limit=int(data["gaze_warning_limit"]),
+            gaze_termination_limit=int(data["gaze_termination_limit"]),
+            medium_score_termination_threshold=float(
+                data["medium_score_termination_threshold"]
+            ),
+            medium_score_action=MediumScoreAction(data["medium_score_action"]),
+            liveness_check_enabled=bool(data["liveness_check_enabled"]),
+            liveness_check_action=(
+                LivenessAction(raw_live) if raw_live is not None else None
+            ),
+            liveness_score_threshold=float(data["liveness_score_threshold"]),
+            liveness_confirmation_frames=int(data["liveness_confirmation_frames"]),
+            identity_similarity_threshold=float(
+                data["identity_similarity_threshold"]
+            ),
+            identity_confirmation_frames=int(data["identity_confirmation_frames"]),
+            audio_noise_floor_dbfs=float(data["audio_noise_floor_dbfs"]),
+            audio_speech_ratio_threshold=float(data["audio_speech_ratio_threshold"]),
+            score_weights=score_weights,
         )
 
 

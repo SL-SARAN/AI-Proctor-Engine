@@ -61,6 +61,12 @@ from proctoring_engine.orchestration import (
     get_orchestration_settings,
 )
 from proctoring_engine.orchestration._routes import _OrchestrationDeps
+from proctoring_engine.fusion.policy_store import (
+    DEFAULT_POLICY_CACHE_TTL_SECONDS,
+    InMemoryPolicyConfigCache,
+    PolicyConfigCache,
+    RedisPolicyConfigCache,
+)
 from proctoring_engine.fusion.state_store import (
     AggregatorStateStore,
     DEFAULT_AGG_STATE_TTL_SECONDS,
@@ -168,6 +174,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     redis_client: object | None = None
     redis_sync_client: object | None = None
     lms_worker: object | None = None
+    policy_cache: PolicyConfigCache = InMemoryPolicyConfigCache(
+        ttl_seconds=DEFAULT_POLICY_CACHE_TTL_SECONDS
+    )
 
     # ---- Pre-pilot safety guard ----------------------------------------
     # Fail fast before mounting routers if staging/prod runs with the
@@ -226,9 +235,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 client=redis_sync_client,
                 ttl_seconds=DEFAULT_AGG_STATE_TTL_SECONDS,
             )
+            policy_cache = RedisPolicyConfigCache(
+                client=redis_sync_client,
+                ttl_seconds=DEFAULT_POLICY_CACHE_TTL_SECONDS,
+            )
             logger.info(
-                "LaunchStateStore, ConnectionLeaseStore, and "
-                "AggregatorStateStore wired to Redis at %s",
+                "LaunchStateStore, ConnectionLeaseStore, "
+                "AggregatorStateStore, and PolicyConfigCache wired to Redis at %s",
                 settings.redis_url,
             )
         else:
@@ -269,6 +282,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             event_buffer=event_buffer,
             lease_store=lease_store,
             agg_state_store=agg_state_store,
+            policy_cache=policy_cache,
         )
         app.include_router(build_ws_router(ws_deps))
 
@@ -330,6 +344,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 lti_settings=lti_settings,
                 get_db=_db_session_factory,
                 evidence_store=_evidence_store,
+                live_ws_policy_wired=True,
+                policy_cache=policy_cache,
             )
             app.include_router(build_orchestration_router(orch_deps))
             if orchestration_settings.lms_callback_url:

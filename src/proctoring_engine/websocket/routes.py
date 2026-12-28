@@ -61,6 +61,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
+    from proctoring_engine.fusion.policy_store import PolicyConfigCache
     from proctoring_engine.fusion.state_store import AggregatorStateStore
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
@@ -153,6 +154,7 @@ class _WsRouterDeps:
     kill_switch_close_grace_seconds: float = 5.0
     lease_store: ConnectionLeaseStore | None = None
     agg_state_store: AggregatorStateStore | None = None
+    policy_cache: PolicyConfigCache | None = None
     policy_snapshot_factory: Callable[[], Any] | None = None
     exemptions_factory: Callable[[_uuid.UUID], Any] | None = None
 
@@ -429,12 +431,49 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
             else:
                 close_code = None
                 close_reason = ""
+                early_policy_config_id = exam_session.policy_config_id
+                early_participant_id = exam_session.participant_id
+                early_exam_reference = exam_session.exam_reference
         finally:
             db.close()
 
         if close_code is not None:
             await websocket.close(code=close_code, reason=close_reason)
             return
+
+        # Resolve PolicySnapshot with NO DB connection held (prevents pool
+        # self-deadlock under concurrent exam-start spikes) and BEFORE
+        # acquiring the lease or transitioning PENDING -> ACTIVE.
+        from proctoring_engine.config import get_settings
+
+        use_hardcoded_policy = get_settings().use_hardcoded_policy
+        if deps.policy_snapshot_factory is not None:
+            policy_snapshot = deps.policy_snapshot_factory()
+        else:
+            from proctoring_engine.fusion.policy_store import (
+                load_policy_snapshot_for_session,
+            )
+
+            try:
+                policy_snapshot = await asyncio.to_thread(
+                    load_policy_snapshot_for_session,
+                    deps.get_db,
+                    early_policy_config_id,
+                    cache=deps.policy_cache,
+                    use_hardcoded=use_hardcoded_policy,
+                )
+            except LookupError as exc:
+                logger.error(
+                    "Failed to load PolicyConfig %s for session %s: %s",
+                    early_policy_config_id,
+                    claims.session_id,
+                    exc,
+                )
+                await websocket.close(
+                    code=WS_CLOSE_SESSION_INVALID,
+                    reason="Policy configuration not found for session.",
+                )
+                return
 
         # Layer 1: acquire single-connection session lease before opening
         # the activation transaction, mutating DB state, or starting threads.
@@ -640,17 +679,44 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                 FrameDispatcherConfig,
             )
 
-            # Single swap boundary: replace PolicySnapshot.default_hardcoded()
-            # once DB/Redis PolicyConfig lookup is enabled pre-pilot.
-            policy_snapshot = (
-                deps.policy_snapshot_factory()
-                if deps.policy_snapshot_factory is not None
-                else PolicySnapshot.default_hardcoded()
-            )
+            # Load exemptions and enrollment embedding off the event loop when
+            # live DB policy lookup is active (keeps sync DB I/O off the loop
+            # and binds them once into the frozen SessionContext).
+            handshake_exemptions: Any = frozenset()
+            handshake_embedding: list[float] | None = None
+            if not use_hardcoded_policy:
+                from datetime import datetime as _dt, timezone as _tz
+                from proctoring_engine.fusion.policy_store import (
+                    load_enrollment_embedding,
+                    load_exemptions_for_participant,
+                )
+
+                def _load_handshake_context() -> tuple[Any, list[float] | None]:
+                    ctx_db = deps.get_db()
+                    try:
+                        ex = (
+                            load_exemptions_for_participant(
+                                ctx_db,
+                                early_participant_id,
+                                exam_reference=early_exam_reference,
+                                now=_dt.now(_tz.utc),
+                            )
+                            if deps.exemptions_factory is None
+                            else frozenset()
+                        )
+                        emb = load_enrollment_embedding(ctx_db, early_participant_id)
+                        return ex, emb
+                    finally:
+                        ctx_db.close()
+
+                handshake_exemptions, handshake_embedding = await asyncio.to_thread(
+                    _load_handshake_context
+                )
+
             exemptions = (
                 deps.exemptions_factory(participant_id)
                 if deps.exemptions_factory is not None
-                else frozenset()
+                else handshake_exemptions
             )
             context = SessionContext(
                 exam_session_id=_uuid.UUID(claims.session_id),
@@ -660,7 +726,7 @@ def build_ws_router(deps: _WsRouterDeps) -> APIRouter:
                 allowed_reference_materials=allowed_reference_materials,
                 permitted_material_details=permitted_material_details,
                 exemptions=exemptions,
-                enrollment_embedding=None,
+                enrollment_embedding=handshake_embedding,
                 policy_snapshot=policy_snapshot,
             )
             from proctoring_engine.fusion.state_store import (
