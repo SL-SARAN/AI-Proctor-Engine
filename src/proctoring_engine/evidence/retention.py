@@ -34,7 +34,6 @@ from proctoring_engine.evidence._protocol import (
     EvidenceStore,
     EvidenceStoreError,
 )
-from proctoring_engine.evidence._storage_key import parse_storage_key
 from proctoring_engine.models import EvidenceArtifact
 
 logger = logging.getLogger(__name__)
@@ -65,31 +64,43 @@ class RetentionDeletionResult:
     artifacts_deleted:
         Number of ``EvidenceArtifact`` rows deleted.
     storage_errors:
-        Number of blobs that failed to delete.
+        Number of blobs that failed to delete or had invalid storage URIs.
+    row_errors:
+        Number of DB row deletions that failed inside their per-row savepoint.
+    commit_failed:
+        ``True`` if a batch ``db.commit()`` failed and the run stopped early.
     """
 
     artifacts_deleted: int
     storage_errors: int
+    row_errors: int = 0
+    commit_failed: bool = False
 
 def run_retention_deletion(
     db: Session,
     store: EvidenceStore,
     now: datetime | None = None,
     batch_size: int = 100,
+    max_batches: int | None = None,
 ) -> RetentionDeletionResult:
     """Delete expired evidence artifacts.
 
-    This function should be called periodically (e.g. every hour) by a
-    scheduler. It processes expired rows in batches to avoid long-running
-    transactions and memory pressure.
+    This function should be called periodically (e.g. daily via the
+    Kubernetes CronJob) by a scheduler. It processes expired rows in
+    bounded batches to avoid long-running transactions and memory
+    pressure, and never deletes or mutates immutable audit tables
+    (``termination_records`` / ``termination_delivery_events``).
 
     The deletion order for each artifact is:
 
     1. Query for expired ``EvidenceArtifact`` rows.
     2. For each artifact, extract the storage key from ``storage_uri``.
-    3. Delete the blob from object storage.
-    4. If blob deletion succeeds, delete the DB row.
-    5. If blob deletion fails, log the error but continue processing.
+    3. Delete the blob from object storage (tolerating 404 / not found).
+    4. If blob deletion succeeds, delete the DB row inside a per-row
+       SAVEPOINT so a single row failure cannot roll back sibling rows
+       in the same batch or double-count ``artifacts_deleted``.
+    5. If blob or row deletion fails, log the error, record the ID so
+       this run makes forward progress, and continue processing.
 
     Parameters
     ----------
@@ -101,30 +112,43 @@ def run_retention_deletion(
         The current timestamp. If ``None``, uses ``datetime.now(timezone.utc)``.
         Passed for deterministic testing.
     batch_size:
-        Maximum number of rows to process in a single run.
+        Maximum number of rows to process per batch (must be >= 1).
+    max_batches:
+        Optional upper bound on batches processed in one run (must be >= 1
+        when set). ``None`` drains all currently expired rows.
 
     Returns
     -------
     RetentionDeletionResult
-        Counts of deleted rows and any storage errors.
+        Counts of deleted rows and any storage/row errors.
     """
+    if isinstance(batch_size, bool) or batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size!r}")
+    if max_batches is not None and (isinstance(max_batches, bool) or max_batches < 1):
+        raise ValueError(f"max_batches must be >= 1, got {max_batches!r}")
+
     if now is None:
         now = datetime.now(timezone.utc)
 
     artifacts_deleted = 0
     storage_errors = 0
-    # Track artifacts that failed blob deletion in this run so we don't
-    # infinite-loop trying to delete a persistently failing blob.
-    failed_artifact_ids: set[uuid.UUID] = set()
+    row_errors = 0
+    commit_failed = False
+    batches_run = 0
+    # Keyset cursor guarantees O(1) memory, O(1) SQL bind params, and
+    # deterministic forward progress even when many rows fail in a row.
+    last_seen_id: uuid.UUID | None = None
 
-    # Process expired EvidenceArtifact rows.
-    # We iterate in batches to avoid loading everything into memory.
+    # Process expired EvidenceArtifact rows in bounded batches.
     while True:
+        if max_batches is not None and batches_run >= max_batches:
+            break
+
         stmt = select(EvidenceArtifact).where(
             EvidenceArtifact.retention_expires_at < now
         )
-        if failed_artifact_ids:
-            stmt = stmt.where(EvidenceArtifact.id.notin_(failed_artifact_ids))
+        if last_seen_id is not None:
+            stmt = stmt.where(EvidenceArtifact.id > last_seen_id)
 
         # Order by id to guarantee deterministic forward progress
         stmt = stmt.order_by(EvidenceArtifact.id).limit(batch_size)
@@ -134,6 +158,8 @@ def run_retention_deletion(
         if not artifacts:
             break
 
+        batches_run += 1
+        last_seen_id = artifacts[-1].id
         batch_deleted = 0
         for artifact in artifacts:
             # Extract the storage key from storage_uri.
@@ -146,14 +172,13 @@ def run_retention_deletion(
                     artifact.storage_uri,
                 )
                 storage_errors += 1
-                failed_artifact_ids.add(artifact.id)
                 continue
 
             # Delete the blob first.
             try:
                 store.delete(storage_key)
             except EvidenceNotFoundError:
-                # Blob already gone — this is fine, continue to delete the row.
+                # Blob already gone — safe to delete the DB row.
                 logger.debug(
                     "Blob already deleted for artifact %s at key %s",
                     artifact.id,
@@ -167,13 +192,14 @@ def run_retention_deletion(
                     exc,
                 )
                 storage_errors += 1
-                failed_artifact_ids.add(artifact.id)
                 continue
 
-            # Delete the DB row.
+            # Delete the DB row inside a savepoint so a single constraint
+            # failure only rolls back this row, not earlier rows in the batch.
             try:
-                db.delete(artifact)
-                db.flush()  # Flush per row to catch constraint violations early
+                with db.begin_nested():
+                    db.delete(artifact)
+                    db.flush()
                 batch_deleted += 1
                 artifacts_deleted += 1
             except Exception as exc:
@@ -182,8 +208,7 @@ def run_retention_deletion(
                     artifact.id,
                     exc,
                 )
-                db.rollback()
-                failed_artifact_ids.add(artifact.id)
+                row_errors += 1
                 continue
 
         # Commit artifact deletions per batch to avoid long-running transactions
@@ -193,15 +218,17 @@ def run_retention_deletion(
             except Exception as exc:
                 logger.error("Failed to commit artifact deletions for batch: %s", exc)
                 db.rollback()
-                # If the batch commit fails, we don't know which individual artifact
-                # caused it. Back out the counter for this batch and break the run
-                # to avoid infinite-looping on a poisoned database connection.
+                # Back out the counter for this batch and stop so we don't
+                # infinite-loop on a poisoned database connection.
                 artifacts_deleted -= batch_deleted
+                commit_failed = True
                 break
 
     return RetentionDeletionResult(
         artifacts_deleted=artifacts_deleted,
         storage_errors=storage_errors,
+        row_errors=row_errors,
+        commit_failed=commit_failed,
     )
 
 def _extract_storage_key(storage_uri: str) -> str | None:
@@ -221,7 +248,8 @@ def _extract_storage_key(storage_uri: str) -> str | None:
         The storage key, or ``None`` if the URI format is unexpected.
     """
     if storage_uri.startswith("s3://"):
-        return storage_uri[5:]  # Strip "s3://"
+        key = storage_uri[5:].strip()
+        return key if key else None
     # Fallback: treat the whole URI as the key (for test fakes).
     if storage_uri.startswith("evidence/"):
         return storage_uri

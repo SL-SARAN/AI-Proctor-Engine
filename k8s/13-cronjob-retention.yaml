@@ -1,0 +1,80 @@
+# Daily evidence retention deletion CronJob.
+# Runs `python -m proctoring_engine.retention` in bounded batches to delete
+# expired evidence blobs from S3/R2 first, then remove their EvidenceArtifact
+# rows without touching immutable termination_records or
+# termination_delivery_events audit rows.
+#
+# Uses component label `retention` (with a dedicated NetworkPolicy in
+# k8s/10-network-policies.yaml) rather than `worker` so the
+# proctoring-engine-worker Service never routes :8081/:9090 traffic to
+# short-lived CronJob pods.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: proctoring-engine-retention
+  namespace: proctoring-engine
+  labels:
+    app.kubernetes.io/name: ai-proctoring-engine
+    app.kubernetes.io/component: retention
+spec:
+  schedule: "0 2 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ai-proctoring-engine
+        app.kubernetes.io/component: retention
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: ai-proctoring-engine
+            app.kubernetes.io/component: retention
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            fsGroup: 1000
+          containers:
+            - name: retention
+              image: proctoring-engine:latest
+              imagePullPolicy: IfNotPresent
+              command:
+                - python
+                - -m
+                - proctoring_engine.retention
+                - --batch-size
+                - "100"
+              envFrom:
+                - configMapRef:
+                    name: proctoring-engine-config
+                - secretRef:
+                    name: proctoring-engine-secret
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 256Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 1000
+                runAsGroup: 1000
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir:
+                medium: Memory
+                sizeLimit: 64Mi

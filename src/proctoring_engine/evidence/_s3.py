@@ -240,6 +240,12 @@ class S3EvidenceStore:
         data = self.download(key)
         return compute_sha256(data)
 
+    def close(self) -> None:
+        """Close the underlying boto3 client HTTP connections."""
+        close = getattr(self._client, "close", None)
+        if callable(close):
+            close()
+
 
 class InMemoryEvidenceStore:
     """In-memory evidence store for unit testing.

@@ -382,3 +382,75 @@ def test_redis_manifest_and_network_policies_are_wired_consistently() -> None:
         for s in sources
     )
     assert redis_np["spec"]["egress"] == []
+
+
+def test_retention_cronjob_manifest_hardening_and_network_policy() -> None:
+    indexed = _index_resources(_load_all_manifests())
+    configmaps = {
+        name for kind, name in indexed if kind == "ConfigMap"
+    }
+    secrets = {
+        name for kind, name in indexed if kind == "Secret"
+    }
+
+    cron = indexed[("CronJob", "proctoring-engine-retention")]
+    spec = cron["spec"]
+    assert spec["schedule"] == "0 2 * * *"
+    assert spec["concurrencyPolicy"] == "Forbid"
+
+    pod_spec = spec["jobTemplate"]["spec"]["template"]["spec"]
+    pod_labels = spec["jobTemplate"]["spec"]["template"]["metadata"]["labels"]
+    assert pod_spec["restartPolicy"] == "OnFailure"
+    container = pod_spec["containers"][0]
+    assert container["command"][:3] == ["python", "-m", "proctoring_engine.retention"]
+
+    # envFrom references resolve to existing ConfigMap and Secret.
+    cm_refs = [r["configMapRef"]["name"] for r in container.get("envFrom", []) if "configMapRef" in r]
+    sec_refs = [r["secretRef"]["name"] for r in container.get("envFrom", []) if "secretRef" in r]
+    assert "proctoring-engine-config" in cm_refs
+    assert "proctoring-engine-secret" in sec_refs
+    assert all(name in configmaps for name in cm_refs)
+    assert all(name in secrets for name in sec_refs)
+
+    # Hardened security context matches 04-deployment-worker.yaml.
+    assert spec["startingDeadlineSeconds"] == 600
+    assert spec["jobTemplate"]["spec"]["backoffLimit"] == 2
+    assert spec["jobTemplate"]["spec"]["activeDeadlineSeconds"] == 1800
+    assert container["resources"]["requests"]
+    assert container["resources"]["limits"]
+    sec_ctx = container["securityContext"]
+    assert sec_ctx["runAsNonRoot"] is True
+    assert sec_ctx["runAsUser"] == 1000
+    assert sec_ctx["runAsGroup"] == 1000
+    assert sec_ctx["readOnlyRootFilesystem"] is True
+    assert sec_ctx["allowPrivilegeEscalation"] is False
+    assert sec_ctx["capabilities"]["drop"] == ["ALL"]
+    assert pod_spec["securityContext"]["fsGroup"] == 1000
+    assert any(m["mountPath"] == "/tmp" for m in container["volumeMounts"])
+    tmp_vol = next(v for v in pod_spec["volumes"] if v["name"] == "tmp")
+    assert tmp_vol["emptyDir"]["medium"] == "Memory"
+    assert tmp_vol["emptyDir"]["sizeLimit"]
+
+    # CronJob pods must NOT be selected by the worker Service.
+    worker_svc = indexed[("Service", "proctoring-engine-worker")]
+    assert not all(
+        pod_labels.get(k) == v for k, v in worker_svc["spec"]["selector"].items()
+    )
+
+    # Dedicated NetworkPolicy grants DNS, Postgres 5432, external HTTPS 443, and zero ingress.
+    ret_np = indexed[("NetworkPolicy", "proctoring-engine-retention")]
+    assert _labels_match(ret_np["spec"]["podSelector"], pod_labels)
+    assert set(ret_np["spec"]["policyTypes"]) == {"Ingress", "Egress"}
+    assert ret_np["spec"]["ingress"] == []
+    egress_ports = {
+        (p.get("port"), p.get("protocol"))
+        for rule in ret_np["spec"]["egress"]
+        for p in rule.get("ports", [])
+    }
+    assert {(53, "UDP"), (53, "TCP"), (5432, "TCP"), (443, "TCP")} <= egress_ports
+    https_rule = next(
+        rule
+        for rule in ret_np["spec"]["egress"]
+        if any(p.get("port") == 443 and p.get("protocol") == "TCP" for p in rule.get("ports", []))
+    )
+    assert any("ipBlock" in target for target in https_rule.get("to", []))
