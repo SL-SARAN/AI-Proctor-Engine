@@ -1058,7 +1058,7 @@ class TestUnifaceBackend:
         """UnifaceBackend falls back to the default uniface cache directory
         if no path/env var is specified.  It shouldn't raise EnvironmentError
         anymore like it did when we required a baked-in path."""
-        import uniface
+        pytest.importorskip("uniface")
         from unittest.mock import patch
 
         # We don't want it to actually download the model during the test,
