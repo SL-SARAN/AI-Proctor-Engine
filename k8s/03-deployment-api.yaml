@@ -52,6 +52,11 @@ spec:
                 name: proctoring-engine-config
             - secretRef:
                 name: proctoring-engine-secret
+          env:
+            # Dedicated worker pods (`k8s/04-deployment-worker.yaml`) own
+            # background outbox polling so API pods do not duplicate loops.
+            - name: RUN_EMBEDDED_WORKERS
+              value: "false"
           # Resource sizing: WebSocket-heavy workload. The CPU request
           # is intentionally low (uvicorn is mostly idle, waiting on
           # socket I/O) but the limit is generous so a burst of inference

@@ -181,7 +181,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # ---- Pre-pilot safety guard ----------------------------------------
     # Fail fast before mounting routers if staging/prod runs with the
     # hardcoded PolicySnapshot default enabled.
-    assert_policy_config_safe(get_settings())
+    app_settings = get_settings()
+    assert_policy_config_safe(app_settings)
 
     # ---- Database session factory --------------------------------------
     # Install the production SessionLocal factory unless a caller/test
@@ -348,7 +349,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 policy_cache=policy_cache,
             )
             app.include_router(build_orchestration_router(orch_deps))
-            if orchestration_settings.lms_callback_url:
+            if (
+                app_settings.run_embedded_workers
+                and orchestration_settings.lms_callback_url
+            ):
                 from proctoring_engine.orchestration._lms_delivery import (
                     HttpLmsDeliveryTransport,
                     LmsDeliveryWorker,
@@ -362,6 +366,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     callback_url=orchestration_settings.lms_callback_url,
                 )
                 lms_worker.start()
+            elif not app_settings.run_embedded_workers:
+                logger.info(
+                    "Embedded background workers disabled (RUN_EMBEDDED_WORKERS=false); "
+                    "run `python -m proctoring_engine.worker` for outbox delivery."
+                )
 
     # ---- Static client bundle ------------------------------------------
     # The browser capture client is built by the Dockerfile's Node.js

@@ -28,6 +28,7 @@ spec:
         app.kubernetes.io/name: ai-proctoring-engine
         app.kubernetes.io/component: worker
     spec:
+      terminationGracePeriodSeconds: 30
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
@@ -41,11 +42,31 @@ spec:
           image: proctoring-engine:latest
           imagePullPolicy: IfNotPresent
           command: ["python", "-m", "proctoring_engine.worker"]
+          ports:
+            - name: health
+              containerPort: 8081
+              protocol: TCP
           envFrom:
             - configMapRef:
                 name: proctoring-engine-config
             - secretRef:
                 name: proctoring-engine-secret
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
           # Resource sizing: ML inference is memory-heavy. The CPU
           # request matches the API tier so a single node can host a
           # 1:1 mix, but the limit is higher to absorb bursty frame

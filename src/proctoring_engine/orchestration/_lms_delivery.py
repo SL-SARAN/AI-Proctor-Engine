@@ -207,6 +207,8 @@ def process_due_lms_deliveries(
     base_backoff_seconds: float = 5.0,
     max_backoff_seconds: float = 300.0,
     lease_seconds: float = 60.0,
+    stop_event: threading.Event | None = None,
+    on_heartbeat: Callable[[], None] | None = None,
 ) -> int:
     """Claim and deliver up to ``batch_size`` due LMS outbox rows.
 
@@ -293,7 +295,43 @@ def process_due_lms_deliveries(
         db_claim.close()
 
     # Phase 2 & 3: send outside DB lock, then persist outcome in a short tx.
-    for item in claimed:
+    processed = 0
+    for idx, item in enumerate(claimed):
+        if stop_event is not None and stop_event.is_set():
+            # Release unstarted claimed rows so another pod picks them up
+            # immediately instead of waiting out the claim lease.
+            release_now = _normalize_utc(now)
+            remaining = claimed[idx:]
+            db_rel = get_db()
+            try:
+                for rem in remaining:
+                    row = db_rel.execute(
+                        select(LmsDeliveryOutbox)
+                        .where(LmsDeliveryOutbox.id == rem.outbox_id)
+                        .with_for_update()
+                    ).scalar_one_or_none()
+                    if (
+                        row is not None
+                        and row.status != LmsDeliveryStatus.DELIVERED
+                        and row.attempt_count == rem.attempt_count
+                    ):
+                        row.attempt_count = max(0, row.attempt_count - 1)
+                        row.next_attempt_at = release_now
+                        row.updated_at = release_now
+                db_rel.commit()
+            except Exception:
+                db_rel.rollback()
+                logger.warning(
+                    "Failed to release %d unstarted LMS outbox claim(s) during shutdown.",
+                    len(remaining),
+                    exc_info=True,
+                )
+            finally:
+                db_rel.close()
+            break
+
+        if on_heartbeat is not None:
+            on_heartbeat()
         try:
             response = transport.send(
                 callback_url,
@@ -305,6 +343,7 @@ def process_due_lms_deliveries(
                 status_code=None,
                 error=str(exc)[:1024],
             )
+        processed += 1
 
         finish_now = _normalize_utc(now)
         db_done = get_db()
@@ -371,7 +410,7 @@ def process_due_lms_deliveries(
         finally:
             db_done.close()
 
-    return len(claimed)
+    return processed
 
 
 def list_lms_deliveries_for_session(
