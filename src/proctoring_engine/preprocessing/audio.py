@@ -25,6 +25,8 @@ from __future__ import annotations
 import base64
 import enum
 import math
+import shutil
+import subprocess
 from dataclasses import dataclass
 from typing import Final, Iterable
 
@@ -41,6 +43,18 @@ VAD_SAMPLE_RATES: Final[frozenset[int]] = frozenset({8000, 16000, 32000, 48000})
 #: Frame durations ``webrtcvad`` accepts (ms).
 VAD_FRAME_DURATIONS: Final[frozenset[int]] = frozenset({10, 20, 30})
 
+#: Wire encodings transcoded via ``ffmpeg``/``libopus`` mapped to demuxer format.
+OPUS_CONTAINER_FORMATS: Final[dict[str, str]] = {
+    "webm_opus": "webm",
+    "ogg_opus": "ogg",
+}
+
+#: Strict input size cap (2 MiB decoded) preventing DoS on ffmpeg subprocesses.
+MAX_TRANSCODE_INPUT_BYTES: Final[int] = 2 * 1024 * 1024
+
+#: Strict output duration cap (seconds), matching wire ``chunk_duration_ms <= 60000``.
+MAX_TRANSCODE_DURATION_SECONDS: Final[int] = 60
+
 
 # ---------------------------------------------------------------------------
 # Error surface
@@ -48,6 +62,10 @@ VAD_FRAME_DURATIONS: Final[frozenset[int]] = frozenset({10, 20, 30})
 
 class AudioDecodeError(Exception):
     """Raised when an audio chunk cannot be decoded or normalised."""
+
+
+class FfmpegUnavailableError(AudioDecodeError):
+    """Raised when ``ffmpeg`` is not installed on PATH."""
 
 
 class DecoderUnknownEncoding(Exception):
@@ -206,6 +224,157 @@ def decode_pcm_audio_chunk(
             f"caller must invoke resample_to_vad_rate()."
         )
     return samples
+
+
+def transcode_opus_to_pcm16(
+    encoded: str,
+    *,
+    encoding: str,
+    sample_rate_hz: int,
+    timeout_seconds: float = 5.0,
+    max_input_bytes: int = MAX_TRANSCODE_INPUT_BYTES,
+    max_duration_seconds: int = MAX_TRANSCODE_DURATION_SECONDS,
+) -> np.ndarray:
+    """Transcode a base64 ``webm_opus`` / ``ogg_opus`` chunk into mono int16 PCM.
+
+    Runs ``ffmpeg`` with stdin/stdout pipes only (zero temp files on read-only
+    root filesystems), strict ``-protocol_whitelist pipe`` isolation (blocking
+    file/network refs from crafted containers), ``-threads 1``, ``-vn -sn -dn``
+    stream stripping, pre-decode base64 size check, and hard input/output/
+    duration/stderr caps against decompression bombs.
+    """
+    container_fmt = (
+        OPUS_CONTAINER_FORMATS.get(encoding) if isinstance(encoding, str) else None
+    )
+    if container_fmt is None:
+        raise DecoderUnknownEncoding(
+            f"Unsupported Opus container encoding {encoding!r}; "
+            f"expected one of {sorted(OPUS_CONTAINER_FORMATS)}."
+        )
+    if sample_rate_hz not in VAD_SAMPLE_RATES:
+        raise AudioDecodeError(
+            f"sample_rate_hz {sample_rate_hz} is not one of "
+            f"{sorted(VAD_SAMPLE_RATES)}."
+        )
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
+        raise ValueError(
+            f"timeout_seconds must be a finite number > 0, got {timeout_seconds!r}"
+        )
+    if (
+        isinstance(max_input_bytes, bool)
+        or not isinstance(max_input_bytes, int)
+        or max_input_bytes < 1
+    ):
+        raise ValueError(
+            f"max_input_bytes must be an integer >= 1, got {max_input_bytes!r}"
+        )
+    if (
+        isinstance(max_duration_seconds, bool)
+        or not isinstance(max_duration_seconds, int)
+        or max_duration_seconds < 1
+    ):
+        raise ValueError(
+            f"max_duration_seconds must be an integer >= 1, got {max_duration_seconds!r}"
+        )
+
+    if not isinstance(encoded, str) or not encoded:
+        raise AudioDecodeError("Opus audio chunk payload is empty.")
+    max_b64_chars = ((max_input_bytes + 2) // 3) * 4
+    if len(encoded) > max_b64_chars:
+        raise AudioDecodeError(
+            f"Encoded Opus chunk exceeds max base64 size "
+            f"({len(encoded)} > {max_b64_chars} chars)."
+        )
+
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise AudioDecodeError(
+            f"chunk payload is not valid base64: {exc}"
+        ) from exc
+
+    if not raw:
+        raise AudioDecodeError("Opus audio chunk payload is empty.")
+    if len(raw) > max_input_bytes:
+        raise AudioDecodeError(
+            f"Opus audio chunk exceeds max input size "
+            f"({len(raw)} > {max_input_bytes} bytes)."
+        )
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        raise FfmpegUnavailableError(
+            "ffmpeg binary not found on PATH; install ffmpeg to transcode "
+            "webm_opus / ogg_opus browser audio chunks."
+        )
+
+    max_output_bytes = sample_rate_hz * 2 * max_duration_seconds
+    cmd = [
+        ffmpeg_bin,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-threads",
+        "1",
+        "-protocol_whitelist",
+        "pipe",
+        "-f",
+        container_fmt,
+        "-i",
+        "pipe:0",
+        "-vn",
+        "-sn",
+        "-dn",
+        "-t",
+        str(max_duration_seconds),
+        "-ac",
+        "1",
+        "-ar",
+        str(sample_rate_hz),
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=raw,
+            capture_output=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AudioDecodeError(
+            f"ffmpeg transcode timed out after {timeout_seconds}s"
+        ) from exc
+    except OSError as exc:
+        raise AudioDecodeError(f"Failed to invoke ffmpeg: {exc}") from exc
+
+    if proc.returncode != 0:
+        stderr = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise AudioDecodeError(
+            f"ffmpeg transcode failed (exit {proc.returncode}): {stderr[:256]}"
+        )
+
+    pcm_bytes = proc.stdout
+    if len(pcm_bytes) > max_output_bytes:
+        raise AudioDecodeError(
+            f"Transcoded PCM exceeds max output size "
+            f"({len(pcm_bytes)} > {max_output_bytes} bytes)."
+        )
+    if len(pcm_bytes) % 2 != 0:
+        raise AudioDecodeError(
+            f"Transcoded PCM-16 output has an odd byte count ({len(pcm_bytes)})."
+        )
+    if not pcm_bytes:
+        return np.array([], dtype=np.int16)
+    return np.frombuffer(pcm_bytes, dtype="<i2").copy()
 
 
 # ---------------------------------------------------------------------------

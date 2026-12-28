@@ -124,6 +124,7 @@ RUN apt-get update \
         libpq5 \
         tini \
         curl \
+        ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 1000 proctoring \
     && useradd --system --uid 1000 --gid proctoring \

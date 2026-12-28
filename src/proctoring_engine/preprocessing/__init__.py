@@ -35,6 +35,10 @@ from proctoring_engine.preprocessing.audio import (
     DecoderPcm16Be,
     DecoderPcm16Le,
     DecoderUnknownEncoding,
+    FfmpegUnavailableError,
+    MAX_TRANSCODE_DURATION_SECONDS,
+    MAX_TRANSCODE_INPUT_BYTES,
+    OPUS_CONTAINER_FORMATS,
     VAD_FRAME_DURATIONS,
     VAD_SAMPLE_RATES,
     compute_rms_db,
@@ -42,6 +46,7 @@ from proctoring_engine.preprocessing.audio import (
     preprocess_audio_chunk,
     resample_to_vad_rate,
     split_into_vad_frames,
+    transcode_opus_to_pcm16,
 )
 from proctoring_engine.preprocessing.scheduler import (
     InferenceDecision,
@@ -73,6 +78,10 @@ __all__ = [
     "DecoderPcm16Be",
     "DecoderPcm16Le",
     "DecoderUnknownEncoding",
+    "FfmpegUnavailableError",
+    "MAX_TRANSCODE_DURATION_SECONDS",
+    "MAX_TRANSCODE_INPUT_BYTES",
+    "OPUS_CONTAINER_FORMATS",
     "VAD_FRAME_DURATIONS",
     "VAD_SAMPLE_RATES",
     "compute_rms_db",
@@ -80,6 +89,7 @@ __all__ = [
     "preprocess_audio_chunk",
     "resample_to_vad_rate",
     "split_into_vad_frames",
+    "transcode_opus_to_pcm16",
     # scheduler
     "InferenceDecision",
     "InferenceModality",

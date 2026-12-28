@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import queue
 import threading
 import time
@@ -114,7 +115,11 @@ from proctoring_engine.inference.object_detection import (
     ObjectDetectorRunner,
 )
 from proctoring_engine.preprocessing.audio import (
+    FfmpegUnavailableError,
+    MAX_TRANSCODE_DURATION_SECONDS,
+    OPUS_CONTAINER_FORMATS,
     split_into_vad_frames,
+    transcode_opus_to_pcm16,
 )
 from proctoring_engine.preprocessing.frames import (
     DecodedFrame,
@@ -331,6 +336,7 @@ class FrameDispatcher:
         self._thread: threading.Thread | None = None
         self._processed_count = 0
         self._error_count = 0
+        self._ffmpeg_missing_warned = False
 
     def _take_buffered_for_ids(
         self,
@@ -700,33 +706,65 @@ class FrameDispatcher:
         message: TelemetryAudioChunk,
         telemetry_event_id: uuid.UUID,
     ) -> None:
-        """Decode the PCM audio, run VAD, push the chunk-level result.
-
-        Browser MediaRecorder Opus/WebM chunks (``encoding not in ('pcm16_le',
-        'pcm16_be')``) are validated and accepted without crashing PCM decode;
-        server-side container transcoding for ``webrtcvad`` requires
-        ffmpeg/libopus and is not yet wired.
-        """
+        """Decode PCM or transcode Opus/WebM audio, run VAD, and emit decisions."""
         encoding = getattr(message.payload, "encoding", "pcm16_le")
-        if encoding not in ("pcm16_le", "pcm16_be"):
+        if encoding in ("pcm16_le", "pcm16_be"):
+            try:
+                samples = _decode_pcm(message, encoding=encoding)
+            except Exception as exc:
+                logger.warning(
+                    "Audio decode failed for session %s: %s",
+                    self._config.context.exam_session_id,
+                    exc,
+                )
+                self._error_count += 1
+                return
+        elif encoding in OPUS_CONTAINER_FORMATS:
+            chunk_ms = getattr(message.payload, "chunk_duration_ms", None)
+            max_dur_s = (
+                min(
+                    MAX_TRANSCODE_DURATION_SECONDS,
+                    max(2, math.ceil(chunk_ms / 1000.0) + 1),
+                )
+                if isinstance(chunk_ms, int) and chunk_ms > 0
+                else MAX_TRANSCODE_DURATION_SECONDS
+            )
+            try:
+                samples = transcode_opus_to_pcm16(
+                    message.payload.audio,
+                    encoding=encoding,
+                    sample_rate_hz=message.payload.sample_rate_hz,
+                    max_duration_seconds=max_dur_s,
+                )
+            except FfmpegUnavailableError:
+                if not self._ffmpeg_missing_warned:
+                    self._ffmpeg_missing_warned = True
+                    logger.warning(
+                        "ffmpeg not available; skipping VAD transcode for %s "
+                        "audio chunks in session %s (install ffmpeg per Dockerfile).",
+                        encoding,
+                        self._config.context.exam_session_id,
+                    )
+                return
+            except Exception as exc:
+                logger.warning(
+                    "Opus audio transcode failed for session %s encoding=%s: %s",
+                    self._config.context.exam_session_id,
+                    encoding,
+                    exc,
+                )
+                self._error_count += 1
+                return
+            if samples.size == 0:
+                return
+        else:
             logger.debug(
-                "Skipping PCM VAD decode for non-PCM audio chunk encoding=%s "
+                "Skipping VAD decode for unsupported audio encoding=%s "
                 "session=%s chunk_duration_ms=%s.",
                 encoding,
                 self._config.context.exam_session_id,
                 getattr(message.payload, "chunk_duration_ms", None),
             )
-            return
-
-        try:
-            samples = _decode_pcm(message, encoding=encoding)
-        except Exception as exc:
-            logger.warning(
-                "Audio decode failed for session %s: %s",
-                self._config.context.exam_session_id,
-                exc,
-            )
-            self._error_count += 1
             return
 
         rms_db = _compute_rms_db(samples)

@@ -244,6 +244,31 @@ jobs:
           docker run --rm proctoring-engine:ci-smoke \
             python -m proctoring_engine.inference.model_manifest verify --dest /models
 
+      - name: Verify ffmpeg transcodes Opus/WebM and Opus/Ogg to PCM in runtime image
+        run: |
+          docker run --rm proctoring-engine:ci-smoke python -c "
+          import base64, subprocess
+          from proctoring_engine.preprocessing.audio import (
+              transcode_opus_to_pcm16,
+              split_into_vad_frames,
+          )
+          from proctoring_engine.inference.audio_vad import AudioVadRunner
+          vad = AudioVadRunner()
+          for enc, fmt in (('webm_opus', 'webm'), ('ogg_opus', 'ogg')):
+              raw = subprocess.check_output([
+                  'ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error',
+                  '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.5',
+                  '-c:a', 'libopus', '-f', fmt, 'pipe:1',
+              ])
+              b64 = base64.b64encode(raw).decode('ascii')
+              samples = transcode_opus_to_pcm16(b64, encoding=enc, sample_rate_hz=16000)
+              assert len(samples) >= 7000, f'{enc}: unexpected sample count {len(samples)}'
+              frames = split_into_vad_frames(samples, sample_rate_hz=16000, duration_ms=20)
+              assert len(frames) >= 20
+              res = vad.run(frames, rms_db=-10.0)
+              print(f'runtime ffmpeg {enc}->PCM->VAD OK:', len(samples), res.event_type)
+          "
+
   client:
     name: Client tests + build
     runs-on: ubuntu-latest
