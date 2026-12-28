@@ -1,6 +1,6 @@
 # System State
 
-Last updated: 2026-12-28 (Option 1: CI, migration guard, env template, and doc alignment)
+Last updated: 2026-12-28 (HEAD `22b445e` — full production architecture & docs sync)
 
 This file is the single source of truth for "where the AI Proctoring
 Engine is right now." Read this first at the start of every session
@@ -30,7 +30,7 @@ Kubernetes deployment.
 | PostgreSQL integration tests | **Implemented (12 cases)** | `tests/integration/test_postgres_immutability.py` |
 | GitHub Actions CI (unit + integration + build + client + gateway) | **Implemented** | `.github/workflows/ci.yml` |
 | Docker image + local compose | **Implemented** | `Dockerfile`, `docker-compose.yml` |
-| Kubernetes manifest set | **Implemented** | `k8s/00-...` through `k8s/10-...` |
+| Kubernetes manifest set | **Implemented** | `k8s/00-...` through `k8s/13-...` |
 | Deployment topology doc | **Implemented** | `docs/DEPLOYMENT.md` |
 | FastAPI application shell (mounts LTI, WS, orchestration, client) | **Implemented** | `src/proctoring_engine/api.py` |
 | AdminUser table + admin-identity resolution | **Implemented (part of initial schema)** | `src/proctoring_engine/models.py` — `AdminUser` is created by the initial migration's `Base.metadata.create_all` |
@@ -836,12 +836,44 @@ it to mark progress and to identify the next single atomic layer.
       `tests/test_migration_chain.py`, completed `.env.example`,
       aligned stale `kill_switch` reason strings, polished 4 minor
       `audio-capture.ts` edge cases, and synced cross-cutting docs.
-- [ ] Server-side Opus/WebM → PCM transcoding (`ffmpeg`/`libopus`) for
-      `webrtcvad`
-- [ ] Live DB/Redis `PolicyConfig` lookup wired into `/ws` (removing
-      `USE_HARDCODED_POLICY` in non-dev)
-- [ ] Operational runtime wiring (`proctoring_engine.worker` entrypoint,
-      retention CronJob, `/metrics`, KMS envelope encryption, `k8s/`
-      Redis/LTI/ML manifest updates, `_AlwaysZeroBackend` replacement)
-- [ ] Production deployment (k8s cluster provisioned, end-to-end
-      smoke test on a live cluster)
+- [x] Live DB/Redis `PolicyConfig` lookup (`4866a1e`) — `policy_store.py`
+      (`RedisPolicyConfigCache`, `load_policy_snapshot_for_session`,
+      cache invalidation on `POST /admin/policy-config`), `live_ws_policy_wired=True`,
+      and pre-lease handshake binding into frozen `SessionContext`.
+- [x] Standalone `proctoring_engine.worker` (`9df33f7`) —
+      `python -m proctoring_engine.worker` with graceful `SIGINT`/`SIGTERM`
+      drain, `RUN_EMBEDDED_WORKERS` API gate, and `/healthz` + `/readyz`
+      probe server (`:8081`).
+- [x] Kubernetes Redis 7 & prod env wiring (`3bd582c`) —
+      `k8s/12-redis.yaml` (`noeviction`), aligned `01-configmap.yaml`
+      (`USE_HARDCODED_POLICY: "false"`, `LTI_STATE_STORE_BACKEND: "redis"`),
+      `02-secret.yaml`, `10-network-policies.yaml`, `pyyaml` in dev deps,
+      and `tests/test_k8s_manifests.py`.
+- [x] ML model weights provisioning & `_AlwaysZeroBackend` removal
+      (`4a97eb3`) — pure-stdlib SHA-256-verified `model_manifest.py`,
+      `Dockerfile` `model-fetcher` stage baking all 4 artifacts into
+      `/models` (incl. `minifasnet/minifasnet_v2.onnx`), CI runtime image
+      verification, and clean removal of `_AlwaysZeroBackend`.
+- [x] Retention CronJob & hardened batching (`30a6216`) —
+      `python -m proctoring_engine.retention`, `k8s/13-cronjob-retention.yaml`
+      (`concurrencyPolicy: Forbid`, dedicated `retention` NetworkPolicy),
+      keyset pagination, per-row savepoints, `row_errors`/`commit_failed`
+      exit codes, and live Postgres 15 immutability verification.
+- [x] KMS envelope encryption (`8c52b63`) — self-contained `AIPE\x01`
+      AES-256-GCM envelopes (`_kms.py`, `Boto3KmsProvider`,
+      `LocalDeterministicKmsProvider` for dev/tests), AAD binding
+      `exam_session_id`/`artifact_id`/`artifact_type`, fail-closed
+      `KMS_KEY_ID` checks in staging/prod, and thread-safe concrete
+      `encryption_key_reference` recording.
+- [x] Bounded-cardinality Prometheus `/metrics` (`0446fdb`) —
+      `metrics.py` mounted on both API (`:8000`) and worker (`:8081`)
+      with optional constant-time `METRICS_AUTH_TOKEN` Bearer auth,
+      `prometheus.io/*` annotations, and `monitoring` NetworkPolicy ingress.
+- [x] Server-side Opus/WebM → PCM transcoding (`22b445e`) — hardened
+      `ffmpeg` `transcode_opus_to_pcm16()` (`-protocol_whitelist pipe`,
+      `-threads 1`, `-vn -sn -dn`, pre-decode base64 cap, duration/output
+      caps) wired into `FrameDispatcher` for `webrtcvad`, `ffmpeg` in
+      `Dockerfile`, and runtime `webm_opus`/`ogg_opus` CI smoke test.
+- [ ] Production deployment (k8s cluster provisioned, external secret
+      manager/IRSA wiring, Redis AUTH/TLS overlay, pinned image digests,
+      and end-to-end load test on a live cluster)

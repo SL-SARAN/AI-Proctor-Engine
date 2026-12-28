@@ -58,10 +58,11 @@ touching code.
 
 ---
 
-## What is built today (HEAD `c864b79` + Option 1 CI/docs alignment)
+## What is built today (HEAD `22b445e` + docs alignment)
 
-All core application layers, edge gateway, browser client, and Steps A–G
-reliability/security hardening are implemented (test counts: see CI):
+All core application layers, edge gateway, browser client, Steps A–G
+reliability/security hardening, and operational P1 runtime wiring are
+implemented on `main` (test counts: see CI):
 
 - **Data model & Alembic chain (`20260717_0001` → `20261228_0006`):**
   - `src/proctoring_engine/models.py` — core entities including
@@ -90,10 +91,11 @@ reliability/security hardening are implemented (test counts: see CI):
   - Explicit `session_ready` gate emitted only after all handshake
     checks pass.
   - Close codes: `4001` auth failed, `4002` expired, `4003` session
-    invalid, `4004` session mismatch, `4005` not learner, `4006`
-    protocol error, `4007` heartbeat timeout, `4008` identity backend
-    unavailable, `4009` consent required, `4010` session already connected
-    / another active session for same participant.
+    invalid (also missing `PolicyConfig`), `4004` session mismatch,
+    `4005` not learner, `4006` protocol error, `4007` heartbeat timeout,
+    `4008` identity backend unavailable, `4009` consent required,
+    `4010` session already connected / another active session for same
+    participant.
   - Layer 1 single-connection lease (`RedisConnectionLeaseStore` /
     `InMemoryConnectionLeaseStore` + Lua compare-and-expire/delete) and
     pong-driven heartbeat (`DEFAULT_LEASE_TTL_SECONDS = 25`).
@@ -102,34 +104,53 @@ reliability/security hardening are implemented (test counts: see CI):
     cross-platform Vitest unit + E2E suite against real FastAPI.
 - **Preprocessing, inference, and fusion:**
   - `src/proctoring_engine/preprocessing/` — frame/audio decode,
-    scheduler, rolling-buffer contract.
+    hardened `ffmpeg` `transcode_opus_to_pcm16()` (`webm_opus` /
+    `ogg_opus` → mono int16 PCM with `-protocol_whitelist pipe`,
+    `-threads 1`, `-vn -sn -dn`, pre-decode base64 cap, and hard
+    duration/output caps), scheduler, rolling-buffer contract.
   - `src/proctoring_engine/inference/` — face presence, identity match,
     head pose / gaze, object detection (denylist), audio VAD
     (`webrtcvad-wheels`), liveness (`uniface[cpu]` MiniFASNetV2),
-    browser events.
+    browser events, and pure-stdlib SHA-256-verified
+    `model_manifest.py` (4 artifacts baked into `/models` in
+    `Dockerfile`, including `minifasnet/minifasnet_v2.onnx`).
   - `src/proctoring_engine/fusion/` — `SessionAggregator` (zero-tolerance,
     gaze ladder, accumulated score, exemptions, book severity),
     `to_snapshot()` / `from_snapshot()`, `RedisAggregatorStateStore`
     with Postgres fallback (`rehydrate_snapshot_from_db()`),
+    live DB/Redis `PolicyConfig` lookup (`policy_store.py` with
+    invalidation on `POST /admin/policy-config`),
     `PolicySnapshot.default_hardcoded()` swap boundary, and
     non-flagging `audio_status` lifecycle events.
-- **Evidence store (`src/proctoring_engine/evidence/`):**
-  - S3-compatible adapter (R2 / MinIO), SHA-256 verification,
-    `run_retention_deletion`, hardened `POST /sessions/{id}/flags/{flag_id}/evidence`
-    (owner check, default `retention_expires_at`).
-- **API / orchestration (`src/proctoring_engine/orchestration/`):**
+- **Evidence store & retention (`src/proctoring_engine/evidence/`, `src/proctoring_engine/retention.py`):**
+  - S3-compatible adapter (R2 / MinIO) with self-contained versioned
+    `AIPE\x01` AES-256-GCM KMS envelope encryption (`_kms.py`,
+    `Boto3KmsProvider`, `LocalDeterministicKmsProvider` for dev/tests,
+    AAD binding `exam_session_id`/`artifact_id`/`artifact_type`,
+    fail-closed `KMS_KEY_ID` guard in `staging`/`prod`/`production`,
+    thread-safe concrete `encryption_key_reference` recording).
+  - Plaintext SHA-256 integrity verification, hardened
+    `POST /sessions/{id}/flags/{flag_id}/evidence`, and keyset/savepoint
+    `run_retention_deletion` invoked by `python -m proctoring_engine.retention`
+    (`k8s/13-cronjob-retention.yaml`).
+- **API, standalone worker, orchestration & metrics:**
   - `SELECT ... FOR UPDATE` row-level locking in `apply_transition`,
     atomic `TERMINATED` + `TerminationRecord` + `Flag` commits,
     `REINSTATED` fast-track undo and re-termination (`REINSTATED → TERMINATED`),
-    `FrameDispatcher` (accepts `pcm16_le`/`pcm16_be` for VAD and skips
-    PCM decode cleanly for `webm_opus`/`ogg_opus`/`unknown`),
+    `FrameDispatcher` (removes `_AlwaysZeroBackend`; skips identity
+    cleanly on approved-override path without suppressing `LIVENESS`;
+    transcodes `webm_opus`/`ogg_opus` via `ffmpeg` into `webrtcvad`),
     `FlagPersistenceWorker` (drain-on-stop, persists audio `encoding`
     and `chunk_duration_ms`).
+  - Standalone `python -m proctoring_engine.worker` (`worker.py`) with
+    graceful `SIGINT`/`SIGTERM` drain, `RUN_EMBEDDED_WORKERS` gate,
+    and `/healthz` + `/readyz` + `/metrics` probe server (`:8081`).
   - Transactional LMS callback outbox (`LmsDeliveryWorker`,
     `FOR UPDATE SKIP LOCKED`, `Idempotency-Key`, exponential backoff,
     dead-lettering, proctor endpoints and learner-safe masking).
-  - Pre-pilot `USE_HARDCODED_POLICY` boot guard blocking `staging` /
-    `prod` / `production`.
+  - Bounded-cardinality Prometheus telemetry (`metrics.py`) exposed on
+    `/metrics` for both API (`:8000`) and worker (`:8081`), with
+    optional constant-time `METRICS_AUTH_TOKEN` Bearer auth.
 - **Browser client (`client/`):**
   - Vanilla TypeScript + Vite + Vitest.
   - `session_ready` timeout + capture gating, `CaptureLoop` with
@@ -138,24 +159,30 @@ reliability/security hardening are implemented (test counts: see CI):
     kill-switch evidence upload, and VAD-gated `AudioCapture`
     (`webm_opus`/`ogg_opus` chunking with graceful permission/track
     handling).
+- **Kubernetes manifests (`k8s/00-` through `k8s/13-`):**
+  - Complete namespace, ConfigMap (`USE_HARDCODED_POLICY: "false"`,
+    `LTI_STATE_STORE_BACKEND: "redis"`, `KMS_*`, `LTI_*`, `LMS_*`,
+    `WORKER_*`, ML model paths), Secret, API & worker Deployments with
+    `prometheus.io/*` annotations, Services, Ingresses, HPAs,
+    NetworkPolicies (scoped Redis `6379`, retention external HTTPS
+    `443`, `monitoring` scrape ingress), Redis 7 (`noeviction`,
+    `12-redis.yaml`), and daily retention CronJob (`13-cronjob-retention.yaml`).
+  - Validated in pytest via `tests/test_k8s_manifests.py` (`pyyaml`
+    declared in `[project.optional-dependencies].dev`).
 - **CI (`.github/workflows/ci.yml`):**
   - Python unit (SQLite, 3.11 & 3.12), PostgreSQL 15 integration,
-    Docker build smoke test, `client/` tests + typecheck + build, and
-    `gateway/` typecheck + unit + E2E tests.
+    Docker build smoke test (verifying runtime `face_recognition`, all 4
+    SHA-256-verified ML model artifacts, and `ffmpeg` `webm_opus` /
+    `ogg_opus` → PCM → `webrtcvad`), `client/` tests + typecheck +
+    build, and `gateway/` typecheck + unit + E2E tests.
 
-## Known remaining gaps (not yet built)
+## Known remaining gaps (operational / post-v1)
 
-- Server-side Opus/WebM → PCM transcoding for `webrtcvad` (requires
-  `ffmpeg`/`libopus`). Browser container chunks are validated,
-  persisted with metadata, and accepted without errors.
-- Live DB/Redis `PolicyConfig` lookup in `/ws` (currently behind
-  `PolicySnapshot.default_hardcoded()` + `live_ws_policy_wired=False`).
-- Standalone `proctoring_engine.worker` entrypoint referenced by
-  `k8s/04-deployment-worker.yaml`, retention CronJob scheduling
-  (`run_retention_deletion`), `/metrics`, KMS envelope encryption,
-  Redis manifest/env wiring in `k8s/`, ML model baking in `Dockerfile`,
-  and `_AlwaysZeroBackend` replacement.
-- Live Kubernetes cluster provisioning and load testing.
+- Live Kubernetes cluster provisioning, external secret manager / IRSA
+  wiring, Redis AUTH/TLS overlay, pinned image tags/digests, and load
+  testing against real exam traffic.
+- Pilot threshold calibration and legal review of consent/retention
+  windows.
 - `pyannote.audio` diarization and earbuds/smartwatch detection are
   **explicitly out of v1**.
 

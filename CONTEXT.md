@@ -38,14 +38,17 @@ A **low-latency AI Proctoring Engine** that:
 ## 2. Current state summary
 
 - All core application layers, the browser client, the Cloudflare DO
-  edge gateway, and Steps A–G hardening are implemented on `main`
-  (Alembic head: `20261228_0006`; test counts: see CI).
-- Remaining work is operational/runtime wiring rather than missing core
-  layers: live DB/Redis policy lookup for `/ws`, server-side Opus/WebM
-  decoding (`ffmpeg`/`libopus`), standalone `proctoring_engine.worker`
-  entrypoint, retention CronJob, `/metrics`, KMS envelope encryption,
-  `k8s/` Redis/LTI/ML wiring, `_AlwaysZeroBackend` cleanup, and live
-  cluster provisioning.
+  edge gateway, Steps A–G hardening, and all P1 operational wiring
+  (live DB/Redis `PolicyConfig` lookup, standalone
+  `proctoring_engine.worker`, `k8s/` Redis 7 + aligned prod env/secrets,
+  SHA-256-verified ML model baking + `_AlwaysZeroBackend` removal,
+  retention CronJob + CLI, KMS AES-256-GCM envelope encryption,
+  bounded-cardinality Prometheus `/metrics`, and hardened `ffmpeg`
+  Opus/WebM → PCM transcoding) are implemented on `main` (HEAD
+  `22b445e`; Alembic head: `20261228_0006`; test counts: see CI).
+- Remaining items are live cluster provisioning (external secret
+  manager/IRSA, Redis AUTH/TLS overlay, pinned tags/digests, load
+  testing), pilot threshold calibration, and legal review.
 
 ## 3. Locked decisions (do not re-derive or re-litigate)
 
@@ -66,27 +69,23 @@ A **low-latency AI Proctoring Engine** that:
 | Policy swap boundary: `PolicySnapshot.default_hardcoded()` gated by `USE_HARDCODED_POLICY` (forbidden in `staging`/`prod`/`production`) | `src/proctoring_engine/config.py`, `src/proctoring_engine/fusion/aggregator.py` |
 | Object detection: denylist (`cell phone`, `laptop`, `tv`, conditional `book`). Earbuds / smartwatches deferred from v1. | `docs/proctoring-engine-v1-spec.md` §3.2 |
 | Liveness: `uniface[cpu]` MiniFASNetV2 via ONNX Runtime (`LIVENESS_MODEL_PATH`); print/screen-replay only | `src/proctoring_engine/inference/liveness.py` |
-| Audio capture: browser VAD-gated `MediaRecorder` (`webm_opus`/`ogg_opus`); backend accepts containers cleanly without `4006` and decodes `pcm16_le`/`pcm16_be` for `webrtcvad` | `client/src/audio-capture.ts`, `src/proctoring_engine/orchestration/_frame_dispatcher.py` |
+| Audio capture & transcoding: browser VAD-gated `MediaRecorder` (`webm_opus`/`ogg_opus`); backend transcodes via hardened `ffmpeg`/`libopus` (`-protocol_whitelist pipe`, `-threads 1`, `-vn -sn -dn`) into `webrtcvad` and also supports `pcm16_le`/`pcm16_be` | `client/src/audio-capture.ts`, `src/proctoring_engine/preprocessing/audio.py`, `src/proctoring_engine/orchestration/_frame_dispatcher.py` |
+| Evidence encryption & retention: self-contained `AIPE\x01` AES-256-GCM KMS envelope encryption (fail-closed `KMS_KEY_ID` in staging/prod, AAD bound to session/flag/artifact_type) + daily retention CronJob (`k8s/13-cronjob-retention.yaml`, keyset/savepoint batching) | `src/proctoring_engine/evidence/_kms.py`, `src/proctoring_engine/evidence/_s3.py`, `src/proctoring_engine/retention.py` |
+| Observability: bounded-cardinality Prometheus `/metrics` on both API (`:8000`) and worker (`:8081`) with optional `METRICS_AUTH_TOKEN` Bearer auth | `src/proctoring_engine/metrics.py`, `src/proctoring_engine/api.py`, `src/proctoring_engine/worker.py` |
 | `kill_switch` reason codes: Python `RULE_*` constants (`second_person`, `gaze_away_frequency`, `accumulated_score`, `liveness_check_failed`, `identity_mismatch`) | `src/proctoring_engine/fusion/aggregator.py`, `client/src/kill-switch.ts` |
 | `PolicyConfig.name` uniqueness: partial unique index on active non-retired rows (`uq_policy_configs_active_name`) | `src/proctoring_engine/models.py` |
 | Embedding storage: JSONB float array for v1 (`pgvector` not used) | `src/proctoring_engine/models.py` |
 
 ## 4. Remaining open / follow-up items
 
-1. **Server-side Opus/WebM transcoding** — wire `ffmpeg`/`libopus` to
-   decode browser `webm_opus`/`ogg_opus` chunks into PCM for `webrtcvad`.
-2. **Live `/ws` `PolicyConfig` loading** — replace
-   `PolicySnapshot.default_hardcoded()` at the single swap boundary so
-   `POST /admin/policy-config` reports `active_in_live_ws: true`.
-3. **Production runtime wiring** — standalone `proctoring_engine.worker`
-   entrypoint (`k8s/04-deployment-worker.yaml`), retention CronJob,
-   `/metrics`, KMS envelope encryption, Redis/LTI env wiring in `k8s/`,
-   ML weights/deps in `Dockerfile`/`pyproject.toml`, and replacing
-   `_AlwaysZeroBackend`.
-4. **Threshold calibration & legal review** — default policy thresholds
+1. **Live Kubernetes cluster provisioning** — external secret manager /
+   IRSA annotations for AWS KMS/S3, Redis AUTH/TLS overlay, pinned
+   container image digests, and load testing against target exam
+   concurrency.
+2. **Threshold calibration & legal review** — default policy thresholds
    and jurisdiction-specific consent/retention windows require pilot
    calibration and legal sign-off.
-5. **TelemetryEvent retention column** — retention currently cascades
+3. **TelemetryEvent retention column** — retention currently cascades
    from `ExamSession.retention_expires_at`; `run_retention_deletion`
    scopes to `EvidenceArtifact` only in v1.
 
@@ -109,7 +108,11 @@ A **low-latency AI Proctoring Engine** that:
 | Preprocessing | `src/proctoring_engine/preprocessing/` |
 | Inference (incl. liveness) | `src/proctoring_engine/inference/` |
 | Fusion & Redis state store | `src/proctoring_engine/fusion/` |
-| Evidence store & retention | `src/proctoring_engine/evidence/` |
+| Evidence store, KMS & retention | `src/proctoring_engine/evidence/`, `src/proctoring_engine/retention.py` |
+| Standalone background worker | `src/proctoring_engine/worker.py` |
+| Prometheus metrics | `src/proctoring_engine/metrics.py` |
+| ML model manifest | `src/proctoring_engine/inference/model_manifest.py` |
+| Kubernetes manifests (`00-` → `13-`) | `k8s/` |
 | Orchestration & LMS outbox | `src/proctoring_engine/orchestration/` |
 | Browser client (capture, buffer, audio) | `client/` |
 | CI workflow | `.github/workflows/ci.yml` |
